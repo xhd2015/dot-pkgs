@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xhd2015/dot-pkgs/go-pkgs/git/cmd"
+	"github.com/xhd2015/dot-pkgs/go-pkgs/git/rebasehook"
 	"github.com/xhd2015/dot-pkgs/go-pkgs/pathfmt"
 	"github.com/xhd2015/gitops/git"
 )
@@ -248,7 +249,8 @@ func MergeBack(opts MergeBackOptions) (*MergeBackResult, error) {
 		}
 	}
 
-	if err := executePlan(plan); err != nil {
+	resolved, err := executePlan(plan)
+	if err != nil {
 		return nil, err
 	}
 
@@ -258,7 +260,7 @@ func MergeBack(opts MergeBackOptions) (*MergeBackResult, error) {
 		result.Message = fmt.Sprintf("merged branch %s into %s", branch, plan.TargetLabel)
 	case "diverged":
 		result.Action = "rebased-and-merged"
-		result.Message = fmt.Sprintf("rebased and merged branch %s into %s", branch, plan.TargetLabel)
+		result.Message = conflictResolverNote(fmt.Sprintf("rebased and merged branch %s into %s", branch, plan.TargetLabel), resolved)
 	}
 	return result, nil
 }
@@ -316,7 +318,8 @@ func mergeBackViaTmpWorktree(
 		}
 	}
 
-	if err := executePlan(tmpPlan); err != nil {
+	resolved, err := executePlan(tmpPlan)
+	if err != nil {
 		return nil, err
 	}
 
@@ -356,8 +359,18 @@ func mergeBackViaTmpWorktree(
 	}
 
 	result.Action = "rebased-and-merged"
-	result.Message = fmt.Sprintf("rebased and merged branch %s into %s", branch, tmpPlan.TargetLabel)
+	result.Message = conflictResolverNote(fmt.Sprintf("rebased and merged branch %s into %s", branch, tmpPlan.TargetLabel), resolved)
 	return result, nil
+}
+
+// conflictResolverNote appends what the repository's on-conflict resolver did,
+// so the land summary names it instead of silently hiding that a conflict was
+// rewritten rather than merged.
+func conflictResolverNote(message string, resolved int) string {
+	if resolved <= 0 {
+		return message
+	}
+	return fmt.Sprintf("%s (%d conflicted path(s) resolved by the repository's on-conflict hook)", message, resolved)
 }
 
 // defaultStashLabel is the product-neutral stash -m message when StashLabel is empty.
@@ -674,29 +687,66 @@ func printDryRun(result *MergeBackResult, plan MergeBackPlan, w io.Writer) (*Mer
 	return result, nil
 }
 
-func executePlan(plan MergeBackPlan) error {
+// executePlan runs the plan and returns how many conflict paths a repository's
+// on-conflict resolver cleared along the way.
+func executePlan(plan MergeBackPlan) (int, error) {
+	resolved := 0
 	for _, cmd := range plan.Commands {
-		if err := runPlannedCommand(cmd, plan.Relation); err != nil {
-			return err
+		count, err := runPlannedCommand(cmd, plan.Relation)
+		if err != nil {
+			return resolved, err
 		}
+		resolved += count
 	}
-	return nil
+	return resolved, nil
 }
 
-func runPlannedCommand(cmd PlannedCommand, relation string) error {
+// runPlannedCommand runs one planned git command and returns the number of
+// conflicted paths a resolver cleared. Rebase commands go through
+// rebasehook.Run so a repository that configures script/git/hooks/rebase/
+// on-conflict can resolve its own generated-file conflicts; every other command
+// is a plain git invocation.
+func runPlannedCommand(cmd PlannedCommand, relation string) (int, error) {
+	if len(cmd.Args) > 0 && cmd.Args[0] == "rebase" {
+		return runPlannedRebase(cmd, relation)
+	}
 	fullArgs := append([]string{"-C", cmd.Dir}, cmd.Args...)
 	logGitVerbose(fullArgs)
 	gitCmd := exec.Command("git", fullArgs...)
 	out, err := gitCmd.CombinedOutput()
 	if err != nil {
-		if len(cmd.Args) > 0 && cmd.Args[0] == "rebase" && (relation == "diverged" || relation == "main-sync") {
+		return 0, fmt.Errorf("git %s: %w\n%s", strings.Join(cmd.Args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return 0, nil
+}
+
+// runPlannedRebase rebases cmd.Dir, letting the repository's on-conflict
+// resolver clear conflicts. A rebase that still has unmerged paths after the
+// resolver (or that has no resolver at all) keeps the previous contract: the
+// rebase is aborted so the checkout is not left half-rewritten, and the caller
+// sees a "rebase conflict:" error. A rebase that stops without conflicts cannot
+// land either, so it is reported instead of being treated as success.
+func runPlannedRebase(cmd PlannedCommand, relation string) (int, error) {
+	logGitVerbose(append([]string{"-C", cmd.Dir}, cmd.Args...))
+	var output strings.Builder
+	outcome, err := rebasehook.Run(context.Background(), rebasehook.Options{
+		Dir:    cmd.Dir,
+		Args:   cmd.Args,
+		Stdout: &output,
+		Stderr: &output,
+	})
+	if err != nil {
+		if (relation == "diverged" || relation == "main-sync") && len(outcome.Conflicts) > 0 {
 			abort := exec.Command("git", "-C", cmd.Dir, "rebase", "--abort")
 			abort.Run()
-			return fmt.Errorf("rebase conflict: %w\n%s", err, strings.TrimSpace(string(out)))
+			return 0, fmt.Errorf("rebase conflict: %w\n%s", err, strings.TrimSpace(output.String()))
 		}
-		return fmt.Errorf("git %s: %w\n%s", strings.Join(cmd.Args, " "), err, strings.TrimSpace(string(out)))
+		return 0, fmt.Errorf("git %s: %w\n%s", strings.Join(cmd.Args, " "), err, strings.TrimSpace(output.String()))
 	}
-	return nil
+	if outcome.Paused {
+		return 0, fmt.Errorf("git %s: rebase stopped before finishing (no conflicts); finish it and retry", strings.Join(cmd.Args, " "))
+	}
+	return outcome.Resolved, nil
 }
 
 func prependCommands(plan MergeBackPlan, cmds []PlannedCommand) MergeBackPlan {
@@ -728,7 +778,7 @@ func prepareMainRemoteSync(mainRepo string, dryRun bool) ([]PlannedCommand, erro
 		return nil, fmt.Errorf("main-sync: %w", err)
 	}
 	for _, c := range cmds {
-		if err := runPlannedCommand(c, "main-sync"); err != nil {
+		if _, err := runPlannedCommand(c, "main-sync"); err != nil {
 			return nil, fmt.Errorf("main-sync: %w", err)
 		}
 	}
@@ -743,7 +793,7 @@ func executeRemove(plan MergeBackPlan, sourcePath, mainRepo, branch string) erro
 		removeCmds = append(removeCmds, PlannedCommand{Dir: mainRepo, Args: []string{"branch", "-D", branch}})
 	}
 	for _, cmd := range removeCmds {
-		if err := runPlannedCommand(cmd, plan.Relation); err != nil {
+		if _, err := runPlannedCommand(cmd, plan.Relation); err != nil {
 			return err
 		}
 	}
