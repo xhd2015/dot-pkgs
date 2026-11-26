@@ -107,6 +107,10 @@ func Run(ctx context.Context, opts Options) (Outcome, error) {
 	}
 	if hook != nil {
 		out.Hook = hook.String()
+		// Pin the resolver while the tree is still the one the rebase starts
+		// from: replaying a commit that predates the resolver deletes it.
+		release := hook.Prepare(ctx, log.stdout, log.stderr)
+		defer release()
 	}
 
 	env := mergeEnv(os.Environ(), opts.Env, []string{

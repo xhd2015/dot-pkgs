@@ -190,7 +190,7 @@ func writeResolver(t *testing.T, repo string, fixture Fixture) {
 		writeFile(t, dir+".sh", resolveScript("shell", shellBody), 0755)
 	case RunShHook:
 		writeFile(t, filepath.Join(dir, "run.sh"), resolveScript("run-sh", runShBody), 0755)
-	case GoHook:
+	case GoHook, LaterHook:
 		writeFile(t, filepath.Join(dir, "main.go"), goResolverBody, 0644)
 	case AllHooks:
 		writeFile(t, dir+".sh", resolveScript("shell", shellBody), 0755)
@@ -230,6 +230,8 @@ func buildDiverged(t *testing.T, req *Request) {
 		// The resolver belongs to the repository, not to this branch: present
 		// in the main checkout's files, never committed here.
 		writeFile(t, filepath.Join(main, filepath.FromSlash(hookDir))+".sh", resolveScript("main-only", shellBody), 0755)
+	case LaterHook:
+		// Committed further down, above the conflicting commit.
 	default:
 		writeResolver(t, main, req.Fixture)
 		if req.Fixture == GoHook || req.Fixture == AllHooks {
@@ -244,6 +246,20 @@ func buildDiverged(t *testing.T, req *Request) {
 	writeFile(t, filepath.Join(main, "feature.txt"), "feature\n", 0644)
 	git(t, main, "add", "-A")
 	git(t, main, "commit", "-m", "feature")
+
+	if req.Fixture == LaterHook {
+		// The resolver arrives *after* the conflicting commit in the replay
+		// order: when the rebase rewrites the conflicting commit, git has
+		// already checked out a tree without any resolver in it.
+		stamp := git(t, main, "rev-parse", "HEAD")
+		writeFile(t, filepath.Join(main, "REVISION.txt"), stamp+"+1", 0644)
+		git(t, main, "add", "-A")
+		git(t, main, "commit", "-m", "bump the stamp")
+		writeResolver(t, main, LaterHook)
+		buildFixtureResolver(t, main)
+		git(t, main, "add", "-A")
+		git(t, main, "commit", "-m", "add on-conflict resolver")
+	}
 
 	git(t, main, "checkout", "main")
 	writeFile(t, filepath.Join(main, "REVISION.txt"), "main", 0644)

@@ -61,6 +61,12 @@ type OnConflict struct {
 	// because this worktree does not carry it (a branch that predates the
 	// hook). The configuration belongs to the repository, not to one commit.
 	FromMain bool
+
+	// command is what Prepare pinned: the built Go binary or the copied shell
+	// script. prepareErr is a failure of that pinning, deferred to the moment a
+	// conflict actually needs the resolver.
+	command    string
+	prepareErr error
 }
 
 // String renders the resolver for an operator log line.
@@ -161,35 +167,105 @@ func hasMainPackage(dir string) bool {
 	return false
 }
 
-// Run executes the resolver with stdout/stderr forwarded. A shell resolver is
-// run by bash (so it needs no executable bit); a Go resolver is built first,
-// then run. Both run with Dir as their working directory.
-func (h *OnConflict) Run(ctx context.Context, stdout, stderr io.Writer) error {
+// Prepare pins the resolver before the rebase starts, and returns the function
+// that releases what it pinned.
+//
+// This is not an optimisation. A rebase checks out one commit at a time, so a
+// file that the commit being replayed does not contain is *deleted* from the
+// working tree; a resolver that a later commit adds is gone exactly when the
+// conflict it should resolve appears. Building the Go program, or copying a
+// shell resolver's directory, while the tree is still checked out keeps the
+// resolver — and the version of it the rebase started with — available to every
+// round.
+//
+// A Go resolver that cannot be built is reported here but kept as a deferred
+// error: a repository whose resolver only fails to compile must still rebase
+// cleanly when there is nothing to resolve.
+func (h *OnConflict) Prepare(ctx context.Context, stdout, stderr io.Writer) (release func()) {
 	if h == nil {
-		return nil
+		return func() {}
 	}
-	command := ""
-	cleanup := func() {}
+	dir, err := os.MkdirTemp("", "dot-pkgs-rebase-on-conflict-*")
+	if err != nil {
+		h.prepareErr = err
+		return func() {}
+	}
+	release = func() { _ = os.RemoveAll(dir) }
+
+	// A resolver may read assets beside itself, so its directory moves with it.
+	// It keeps running *from the checkout*, though: a resolver finds the
+	// repository with `git rev-parse --show-toplevel`, and a copy under the
+	// temporary root is not inside any working tree. Only the files are pinned;
+	// the cwd stays h.Dir.
+	pinned := filepath.Join(dir, "resolver")
+	if err := copyTree(h.Dir, pinned); err != nil {
+		h.prepareErr = fmt.Errorf("copy %s: %w", h.String(), err)
+		return release
+	}
+	h.Dir = pinned
+
 	if h.Kind == KindGo {
-		dir, err := os.MkdirTemp("", "dot-pkgs-rebase-on-conflict-*")
-		if err != nil {
-			return fmt.Errorf("build %s: %w", h.String(), err)
-		}
-		cleanup = func() { _ = os.RemoveAll(dir) }
-		command = filepath.Join(dir, "on-conflict")
-		build := exec.CommandContext(ctx, "go", "build", "-o", command, "./"+filepath.ToSlash(HookPath))
+		h.command = filepath.Join(dir, "on-conflict")
+		build := exec.CommandContext(ctx, "go", "build", "-o", h.command, "./"+filepath.ToSlash(HookPath))
 		build.Dir = h.Toplevel
 		build.Env = h.env(os.Environ())
 		build.Stdout = writerOrDiscard(stdout)
 		build.Stderr = writerOrDiscard(stderr)
 		if err := build.Run(); err != nil {
-			cleanup()
-			return fmt.Errorf("build %s: %w", h.String(), err)
+			h.prepareErr = fmt.Errorf("build %s: %w", h.String(), err)
+			h.command = ""
 		}
-	} else {
+		return release
+	}
+	h.command = filepath.Join(pinned, filepath.Base(h.Script))
+	return release
+}
+
+// copyTree copies the regular files of src into dst, keeping subdirectories.
+func copyTree(src, dst string) error {
+	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, info.Mode().Perm())
+	})
+}
+
+// Run executes the resolver with stdout/stderr forwarded. A shell resolver is
+// run by bash (so it needs no executable bit); a Go resolver is run from the
+// binary Prepare built. Both run with Dir as their working directory.
+func (h *OnConflict) Run(ctx context.Context, stdout, stderr io.Writer) error {
+	if h == nil {
+		return nil
+	}
+	if h.prepareErr != nil {
+		return h.prepareErr
+	}
+	command := h.command
+	if command == "" {
+		// Run was called without Prepare, which the package's own driver never
+		// does; fall back to the checked-out resolver so the type still works
+		// on its own.
+		if h.Kind == KindGo {
+			return fmt.Errorf("run %s: not prepared", h.String())
+		}
 		command = h.Script
 	}
-	defer cleanup()
 
 	var cmd *exec.Cmd
 	if h.Kind == KindGo {
@@ -214,10 +290,14 @@ func (h *OnConflict) Run(ctx context.Context, stdout, stderr io.Writer) error {
 // one that holds the resolver. A resolver found in the checkout being rebased
 // needs no pinning — its own directory is already inside it.
 func (h *OnConflict) env(base []string) []string {
-	if !h.FromMain || h.Worktree == "" || samePath(h.Worktree, h.Toplevel) {
+	if h.Worktree == "" {
 		return base
 	}
-	gitDir, err := GitDirFrom(h.Toplevel, h.Worktree)
+	// The resolver always runs from its pinned directory, which is under the
+	// temporary root and therefore inside no working tree. Naming the checkout
+	// being rebased here is what keeps `git rev-parse --show-toplevel` — and so
+	// every resolver's own discovery step — answering with that checkout.
+	gitDir, err := GitDir(h.Worktree)
 	if err != nil {
 		return base
 	}

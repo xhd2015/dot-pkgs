@@ -112,6 +112,10 @@ const (
 	NoopHook       Fixture = "noop"
 	MainOnlyHook   Fixture = "main-only"
 	MultiCommit    Fixture = "multi-commit"
+	// LaterHook puts the resolver in a commit the rebase replays *after* the
+	// conflicting one, which is the shape a repository has when the resolver
+	// was added on top of the work being rebased.
+	LaterHook Fixture = "later-hook"
 )
 
 // Request drives one rebasehook.Run call.
