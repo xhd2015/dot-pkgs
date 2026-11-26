@@ -116,18 +116,15 @@ func Run(ctx context.Context, opts Options) (Outcome, error) {
 	})
 
 	runErr := runGit(ctx, opts.Dir, env, args, log)
-	if runErr == nil {
-		// `git rebase -i` stops at a `break` with exit status 0 while the
-		// rebase is still in progress; the state, not the status, is the fact.
-		if InProgress(opts.Dir) {
-			out.Paused = true
-			return out, nil
+	if !InProgress(opts.Dir) {
+		// The exit status is not the question: `git rebase -i` stops at a
+		// `break` with status 0, and a rebase that genuinely failed still ends
+		// with no state left to continue from.
+		if runErr != nil {
+			return out, runErr
 		}
 		out.Finished = true
 		return out, nil
-	}
-	if !InProgress(opts.Dir) {
-		return out, runErr
 	}
 	if !resolveConflicts {
 		out.Conflicts, _ = UnmergedPaths(opts.Dir)
@@ -140,19 +137,44 @@ func Run(ctx context.Context, opts Options) (Outcome, error) {
 		maxRounds = DefaultMaxRounds
 	}
 	conflicts, _ := UnmergedPaths(opts.Dir)
-	// continueErr keeps the last `git rebase --continue` failure: a continue that
-	// fails and leaves no conflicts is not an operator pause, so it must be
-	// reported rather than reported as Paused.
-	var continueErr error
+	// continues counts `git rebase --continue` invocations, so a continue that
+	// keeps failing without leaving a conflict cannot spin forever.
+	continues := 0
 	for {
 		if len(conflicts) == 0 {
-			if continueErr != nil {
-				return out, continueErr
+			// No unmerged paths, but the rebase is still stopped. Two very
+			// different things look like this:
+			//
+			//   - an operator stop — `break` or `edit` in an interactive rebase —
+			//     which must be left exactly where the operator put it; and
+			//   - a stop whose conflict git already resolved and staged itself,
+			//     because rerere recognised it and rerere.autoupdate is on.
+			//     Nothing is unmerged there, yet the replayed commit is still not
+			//     created, so the branch is half replayed.
+			//
+			// The rebase's own todo says which one this is; continuing the second
+			// is what finishes it, and leaving it paused fails the land.
+			if !stoppedOnUnfinishedCommit(InProgressDir(opts.Dir)) {
+				out.Paused = true
+				return out, nil
 			}
-			// A stop without conflicts is the operator's (break, edit) or a
-			// signal we cannot resolve; leave the rebase where it is.
-			out.Paused = true
-			return out, nil
+			if continues >= maxRounds {
+				out.Paused = true
+				return out, fmt.Errorf("%w: rebase stayed stopped after %d continue attempt(s)", ErrConflict, continues)
+			}
+			continues++
+			done, err := rebaseContinue(ctx, opts.Dir, env, log)
+			if err != nil {
+				return out, err
+			}
+			if done {
+				out.Finished = true
+				return out, nil
+			}
+			if conflicts, err = UnmergedPaths(opts.Dir); err != nil {
+				return out, err
+			}
+			continue
 		}
 		if hook == nil {
 			out.Conflicts = conflicts
@@ -180,24 +202,78 @@ func Run(ctx context.Context, opts Options) (Outcome, error) {
 		out.Resolved += len(conflicts)
 
 		// Conflicts are staged; finish the commit the rebase is replaying.
-		continueErr = runGit(ctx, opts.Dir, env, []string{"rebase", "--continue"}, log)
-		if continueErr != nil {
-			if !InProgress(opts.Dir) {
-				return out, continueErr
-			}
-			// The next commit may conflict as well: go round again.
-		} else {
-			continueErr = nil
-			if !InProgress(opts.Dir) {
-				out.Finished = true
-				return out, nil
-			}
-		}
-		conflicts, err = UnmergedPaths(opts.Dir)
+		continues++
+		done, err := rebaseContinue(ctx, opts.Dir, env, log)
 		if err != nil {
 			return out, err
 		}
+		if done {
+			out.Finished = true
+			return out, nil
+		}
+		// The next commit may conflict as well: go round again.
+		if conflicts, err = UnmergedPaths(opts.Dir); err != nil {
+			return out, err
+		}
 	}
+}
+
+// rebaseContinue runs `git rebase --continue` and reports whether the rebase is
+// over. A non-zero exit while the rebase is still in progress is not a failure
+// of its own: the commit being replayed may have conflicted again, which the
+// caller reads from the unmerged set. An exit that did end the rebase is
+// returned as an error, because that is a rebase that stopped badly.
+func rebaseContinue(ctx context.Context, dir string, env []string, log *teeLog) (done bool, err error) {
+	runErr := runGit(ctx, dir, env, []string{"rebase", "--continue"}, log)
+	if !InProgress(dir) {
+		return true, runErr
+	}
+	return false, nil
+}
+
+// InProgressDir returns the git directory holding the rebase state, or "" when
+// no rebase is in progress.
+func InProgressDir(dir string) string {
+	gitDir, err := GitDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, name := range []string{"rebase-merge", "rebase-apply"} {
+		path := filepath.Join(gitDir, name)
+		if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
+			return path
+		}
+	}
+	return ""
+}
+
+// stoppedOnUnfinishedCommit reports whether a stopped rebase is stopped *on* a
+// commit it has not finished creating, as opposed to at an operator stop.
+//
+// `git rebase -i` records what it just did in rebase-merge/done: an unfinished
+// replay ends in a `pick` line (git stops because creating that commit failed or
+// because a resolver left it staged), while an ask-the-operator stop ends in the
+// verb the operator wrote, `break` or `edit`. A `merge`/`reword` stop that rewrote
+// history is likewise the operator's, so only `pick` counts.
+func stoppedOnUnfinishedCommit(rebaseDir string) bool {
+	if rebaseDir == "" {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(rebaseDir, "done"))
+	if err != nil {
+		// A non-interactive rebase has no done file; a stop without conflicts and
+		// without a todo is the ambiguous case, which the caller keeps as Paused.
+		return false
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		fields := strings.Fields(lines[i])
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		return fields[0] == "pick"
+	}
+	return false
 }
 
 // InProgress reports whether dir has a rebase in progress. The probe asks Git
