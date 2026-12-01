@@ -442,3 +442,121 @@ func TestSyncNoopWhenUpToDate(t *testing.T) {
 		t.Fatalf("unexpected work: %+v", res)
 	}
 }
+
+// --- IgnoreDirty -----------------------------------------------------------
+//
+// The KB hub collects dirt no automatic commit may stage: a binary asset, an
+// unsent review-state file. Before Options.IgnoreDirty existed that dirt failed
+// every sync with "commit or stash them", so the hub never reached the remote and
+// readers silently stopped receiving new knowledge. These tests pin both halves:
+// ignored dirt must not block, and everything else must still block.
+
+// ignoredSet builds the filter a caller with a classifier passes: the paths it
+// refuses to commit.
+func ignoredSet(paths ...string) func(context.Context, string) ([]string, error) {
+	return func(context.Context, string) ([]string, error) { return paths, nil }
+}
+
+// dirtyBinaryHub is the recurring real state: an untracked binary plus an unsent
+// state file, neither of which any automatic commit may stage.
+func dirtyBinaryHub(t *testing.T) *repo {
+	t.Helper()
+	r := newRepo(t)
+	writeFile(t, filepath.Join(r.dir, "logo.png"), string([]byte{0x89, 'P', 'N', 'G', 0x00}))
+	writeFile(t, filepath.Join(r.dir, "review-state", "1.json"), "{\"k\":1}\n")
+	return r
+}
+
+func TestSyncIgnoresDirtyPathsTheCallerRefusesToCommit(t *testing.T) {
+	r := dirtyBinaryHub(t)
+	r.peer("up.md", "# up\n", "upstream")
+
+	if _, err := Sync(context.Background(), Options{Dir: r.dir}, os.Stderr); !errors.Is(err, ErrDirtyWorktree) {
+		t.Fatalf("without a filter the dirty hub must block, got %v", err)
+	}
+
+	res, err := Sync(context.Background(), Options{
+		Dir:         r.dir,
+		Push:        true,
+		IgnoreDirty: ignoredSet("logo.png", "review-state/1.json"),
+	}, os.Stderr)
+	if err != nil {
+		t.Fatalf("ignored dirt must not block the merge: %v", err)
+	}
+	if res.Incoming != 1 || res.Tip == "" {
+		t.Fatalf("merge did not run: %+v", res)
+	}
+	if got := strings.Join(res.Ignored, ","); got != "logo.png,review-state/1.json" {
+		t.Fatalf("Ignored = %q, want both paths reported", got)
+	}
+	if !res.Pushed || r.remoteMaster() != res.Tip {
+		t.Fatalf("merged tip was not published: pushed=%v master=%s tip=%s",
+			res.Pushed, r.remoteMaster(), res.Tip)
+	}
+	// The ignored files must still be on disk, uncommitted: "ignored" is not "staged".
+	if _, statErr := os.Stat(filepath.Join(r.dir, "logo.png")); statErr != nil {
+		t.Fatalf("ignored file was removed: %v", statErr)
+	}
+	if tracked := r.git("ls-tree", "-r", "--name-only", "HEAD"); strings.Contains(tracked, "logo.png") {
+		t.Fatalf("ignored file must not be committed:\n%s", tracked)
+	}
+}
+
+// A dirty path the incoming commits also touch is a real refusal, not a policy
+// question: git aborts that merge itself. The filter must not launder it.
+func TestSyncIgnoreDirtyDoesNotRelaxOverlap(t *testing.T) {
+	r := newRepo(t)
+	r.commit("INDEX.md", "# index\nboss\n", "index")
+	r.git("push", "-q", "origin", "HEAD:master")
+	r.peer("INDEX.md", "# index\npeer\n", "peer edit")
+	writeFile(t, filepath.Join(r.dir, "INDEX.md"), "# index\ndirty\n")
+
+	resolverRan := false
+	resolver := func(context.Context, string, []Conflict) error {
+		resolverRan = true
+		return nil
+	}
+	_, err := Sync(context.Background(), Options{
+		Dir:         r.dir,
+		Resolve:     resolver,
+		IgnoreDirty: ignoredSet("INDEX.md"),
+	}, os.Stderr)
+	if !errors.Is(err, ErrDirtyOverlap) {
+		t.Fatalf("err = %v, want ErrDirtyOverlap even when ignored", err)
+	}
+	if resolverRan {
+		t.Fatal("resolver must not run: git refuses before conflict detection")
+	}
+}
+
+// A classifier that cannot answer must not widen the gate. Merging over dirt we
+// failed to classify is worse than not merging.
+func TestSyncIgnoreDirtyErrorFallsBackToStrict(t *testing.T) {
+	r := dirtyBinaryHub(t)
+	r.peer("up.md", "# up\n", "upstream")
+
+	_, err := Sync(context.Background(), Options{
+		Dir: r.dir,
+		IgnoreDirty: func(context.Context, string) ([]string, error) {
+			return nil, errors.New("classifier unavailable")
+		},
+	}, os.Stderr)
+	if !errors.Is(err, ErrDirtyWorktree) {
+		t.Fatalf("err = %v, want ErrDirtyWorktree when the filter fails", err)
+	}
+}
+
+// Only the named paths are ignored; anything else still blocks, so the field
+// cannot be used as "ignore everything".
+func TestSyncIgnoreDirtyLeavesUnnamedPathsBlocking(t *testing.T) {
+	r := dirtyBinaryHub(t)
+	r.peer("up.md", "# up\n", "upstream")
+
+	_, err := Sync(context.Background(), Options{
+		Dir:         r.dir,
+		IgnoreDirty: ignoredSet("logo.png"), // review-state/1.json is not named
+	}, os.Stderr)
+	if !errors.Is(err, ErrDirtyWorktree) {
+		t.Fatalf("err = %v, want ErrDirtyWorktree for the unnamed path", err)
+	}
+}

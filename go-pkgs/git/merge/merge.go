@@ -91,6 +91,19 @@ type Options struct {
 	// Resolve handles text conflicts. Nil means "no resolver": a conflict leaves
 	// the merge aborted and returns ErrConflict.
 	Resolve ResolveFunc
+	// IgnoreDirty names uncommitted paths that must not block the merge.
+	//
+	// A caller that already classifies its tree ("may an automatic commit stage
+	// this?") has to ask the same question here ("may we merge over this?"), or
+	// dirt nobody will ever commit -- a binary, a checkout-local state file --
+	// blocks syncing forever and the reader silently stops receiving updates.
+	//
+	// An ignored path that the incoming commits also touch still fails as
+	// ErrDirtyOverlap: git refuses that merge for a real reason, and lowering the
+	// gate would only move the failure to a message nobody can act on.
+	//
+	// Nil keeps the strict behaviour: every dirty path blocks.
+	IgnoreDirty func(ctx context.Context, dir string) ([]string, error)
 	// Config holds extra git config for every invocation, as "key=value"
 	// entries, applied with -c. Unattended callers pass
 	// "core.hooksPath=<empty dir>" so a developer's global hooks cannot fail an
@@ -119,6 +132,13 @@ type Result struct {
 	MergeCommit string
 	// Resolved lists the paths the resolver cleared.
 	Resolved []string
+	// Ignored lists dirty paths that did not block the merge because
+	// Options.IgnoreDirty named them. Reported so "merged anyway" is never silent.
+	Ignored []string
+	// Blocked lists the dirty paths that stopped the merge, when they did. The
+	// error text carries a count (or the first five names) for a log line; this is
+	// the complete set, so a caller can write a record an operator can act on.
+	Blocked []string
 	// Foreign is how many commits were already on HEAD and absent from the target
 	// before Sync merged anything.
 	Foreign int
@@ -223,7 +243,7 @@ func run(ctx context.Context, opts Options, log io.Writer, remote, target string
 	// Refuse before git aborts mid-way with a message the operator cannot act on:
 	// git's own refusal arrives before conflict detection, so the resolver would
 	// never run and the caller would look broken.
-	if err := checkDirty(ctx, dir, incomingPaths); err != nil {
+	if err := checkDirty(ctx, opts, dir, incomingPaths, res); err != nil {
 		return err
 	}
 
@@ -411,7 +431,13 @@ func gitPathOf(dir, name string) (string, bool) {
 // naming the files. The check is explicit so the caller sees "commit first"
 // instead of git's abort, which arrives before conflict detection and would make
 // the resolver look broken.
-func checkDirty(ctx context.Context, dir string, incoming []string) error {
+//
+// The overlap test runs first and sees every dirty path, ignored or not: git
+// refuses a merge over a file the incoming commits touch, so a policy list must not
+// launder it. Only when nothing overlaps does Options.IgnoreDirty decide, and the
+// paths it names stop being blockers so dirt no automatic commit may stage cannot
+// stop the sync.
+func checkDirty(ctx context.Context, opts Options, dir string, incoming []string, res *Result) error {
 	raw, err := cmd.Run(ctx, dir, "status", "--porcelain=v1", "-z", "--untracked-files=all")
 	if err != nil {
 		return fmt.Errorf("merge: status: %w", err)
@@ -432,15 +458,59 @@ func checkDirty(ctx context.Context, dir string, incoming []string) error {
 	if len(dirty) == 0 {
 		return nil
 	}
+	// Overlap is tested against EVERY dirty path, ignored or not. A file the
+	// incoming commits also touch cannot be merged over, whatever policy the
+	// caller has about committing it -- git itself refuses.
 	var overlap []string
 	for _, p := range incoming {
 		if _, ok := dirty[p]; ok {
 			overlap = append(overlap, p)
 		}
 	}
-	if len(overlap) == 0 {
-		return fmt.Errorf("%w: commit or stash them before syncing (%d path(s))", ErrDirtyWorktree, len(dirty))
+	if len(overlap) > 0 {
+		if res != nil {
+			res.Blocked = append([]string(nil), overlap...)
+		}
+		return reportOverlap(overlap)
 	}
+
+	// No overlap: only policy decides. Paths the caller refuses to commit are
+	// reported and skipped, so dirt that will never be staged cannot block the
+	// sync forever.
+	ignored, ignoreErr := resolveIgnoredDirty(ctx, opts, dir)
+	if ignoreErr != nil {
+		// A classifier that cannot answer must not widen the gate: fall back to
+		// the strict behaviour rather than merging over something unknown.
+		ignored = nil
+	}
+	var ignoredHit []string
+	for p := range dirty {
+		if ignored[p] {
+			ignoredHit = append(ignoredHit, p)
+		}
+	}
+	sort.Strings(ignoredHit)
+	if res != nil {
+		res.Ignored = ignoredHit
+	}
+	if remaining := len(dirty) - len(ignoredHit); remaining > 0 {
+		if res != nil {
+			blocking := make([]string, 0, remaining)
+			for p := range dirty {
+				if !ignored[p] {
+					blocking = append(blocking, p)
+				}
+			}
+			sort.Strings(blocking)
+			res.Blocked = blocking
+		}
+		return fmt.Errorf("%w: commit or stash them before syncing (%d path(s))", ErrDirtyWorktree, remaining)
+	}
+	return nil
+}
+
+// reportOverlap is the shared wording for the overlap refusal.
+func reportOverlap(overlap []string) error {
 	sort.Strings(overlap)
 	const shown = 5
 	if len(overlap) > shown {
@@ -448,6 +518,27 @@ func checkDirty(ctx context.Context, dir string, incoming []string) error {
 			ErrDirtyOverlap, strings.Join(overlap[:shown], ", "), len(overlap)-shown)
 	}
 	return fmt.Errorf("%w: %s; commit before syncing", ErrDirtyOverlap, strings.Join(overlap, ", "))
+}
+
+// resolveIgnoredDirty asks the caller which dirty paths it refuses to commit, and
+// returns them as a set. A nil filter (or a nil result) means nothing is ignored,
+// which is the strict behaviour every caller had before the field existed.
+func resolveIgnoredDirty(ctx context.Context, opts Options, dir string) (map[string]bool, error) {
+	if opts.IgnoreDirty == nil {
+		return nil, nil
+	}
+	paths, err := opts.IgnoreDirty(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		p = strings.TrimSpace(filepath.ToSlash(p))
+		if p != "" {
+			out[p] = true
+		}
+	}
+	return out, nil
 }
 
 func markersIn(ctx context.Context, dir string, paths []string) []string {
