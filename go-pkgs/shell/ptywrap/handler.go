@@ -89,9 +89,25 @@ func HandleTerminalWebSocket(w http.ResponseWriter, r *http.Request, mgr *Manage
 		s = mgr.get(sessionID)
 	}
 
-	if s == nil && sessionID != "" && attachMode == "web" {
-		// Reconnect must never silently replace a missing terminal or rerun a
-		// command in a fresh shell. Legacy/CLI modes retain their old policy.
+	if s == nil && attachMode == "web" {
+		// A web attachment is total: attach to an existing session or report it
+		// missing. It never creates a shell, so an empty session_id, a retry
+		// before the handshake assigned one, and a StrictMode remount are all
+		// indistinguishable from an unknown id — and none of them can mint a
+		// durable PTY that outlives its socket. Clients create through
+		// POST /api/terminal/sessions and then attach by id.
+		// Legacy/CLI modes retain their create-on-connect policy.
+		reason := "empty_session_id"
+		if sessionID != "" {
+			reason = "unknown_session_id"
+		}
+		mgr.logLifecycle("web_attach_miss",
+			"requested_session_id", sessionID,
+			"name", name,
+			"cwd", cwd,
+			"attach_mode", attachMode,
+			"missing_reason", reason,
+		)
 		_ = conn.WriteJSON(map[string]string{"type": "session_state", "status": "missing", "session_id": sessionID})
 		_ = conn.Close()
 		return
@@ -99,7 +115,8 @@ func HandleTerminalWebSocket(w http.ResponseWriter, r *http.Request, mgr *Manage
 
 	if s == nil {
 		// Evidence for leak diagnosis: client asked to reattach but session was
-		// gone (or never sent id) → createShell allocates a new PTY.
+		// gone → createShell allocates a new PTY. Unreachable for web mode,
+		// which returned above.
 		if sessionID != "" {
 			mgr.logLifecycle("reattach_miss",
 				"requested_session_id", sessionID,
