@@ -55,3 +55,49 @@ func TestStopCancelsInFlightRequests(t *testing.T) {
 		t.Fatalf("stopped mapping was removed: %v", routes)
 	}
 }
+
+func TestEnsureAtResumesRemainingIdleWindow(t *testing.T) {
+	m, p, advance := testManager(t)
+	ctx := context.Background()
+	now := m.now()
+	// The last real request was nine minutes before this process started, so a
+	// restored route has one minute left rather than a fresh ten.
+	route, err := m.EnsureAt(ctx, "p.example.com", 8421, now.Add(-9*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := now.Add(time.Minute)
+	if route.ExpiresAt == nil || !route.ExpiresAt.Equal(want) {
+		t.Fatalf("expiresAt=%v want %v", route.ExpiresAt, want)
+	}
+	if got := m.List(); len(got) != 1 || got[0].ExpiresAt == nil || !got[0].ExpiresAt.Equal(want) {
+		t.Fatalf("list=%v", got)
+	}
+	advance(time.Minute)
+	if err := m.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.List(); len(got) != 1 || got[0].Status != StatusDown || len(p.removed) != 1 {
+		t.Fatalf("restored route outlived its lease: %v removed=%v", got, p.removed)
+	}
+}
+
+func TestEnsureAtZeroSeedMatchesEnsureAndClampsFuture(t *testing.T) {
+	m, _, _ := testManager(t)
+	ctx := context.Background()
+	now := m.now()
+	route, err := m.EnsureAt(ctx, "zero.example.com", 8421, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if route.ExpiresAt == nil || !route.ExpiresAt.Equal(now.Add(10*time.Minute)) {
+		t.Fatalf("zero seed expiresAt=%v", route.ExpiresAt)
+	}
+	route, err = m.EnsureAt(ctx, "future.example.com", 8422, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if route.ExpiresAt == nil || !route.ExpiresAt.Equal(now.Add(10*time.Minute)) {
+		t.Fatalf("future seed expiresAt=%v", route.ExpiresAt)
+	}
+}

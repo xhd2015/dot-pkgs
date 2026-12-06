@@ -133,6 +133,18 @@ func New(opts Options) (*Manager, error) {
 }
 
 func (m *Manager) Ensure(ctx context.Context, hostname string, port int) (Route, error) {
+	return m.ensure(ctx, hostname, port, time.Time{})
+}
+
+// EnsureAt publishes like Ensure but seeds the idle clock with lastUsed, so a
+// route restored after a restart resumes its remaining window instead of
+// renewing it from this process's start. A zero lastUsed means "now" and
+// behaves exactly like Ensure; a future value is clamped to now.
+func (m *Manager) EnsureAt(ctx context.Context, hostname string, port int, lastUsed time.Time) (Route, error) {
+	return m.ensure(ctx, hostname, port, lastUsed)
+}
+
+func (m *Manager) ensure(ctx context.Context, hostname string, port int, restoredAt time.Time) (Route, error) {
 	hostname = strings.ToLower(strings.TrimSpace(hostname))
 	if hostname == "" || strings.ContainsAny(hostname, "/: \\*\r\n") {
 		return Route{}, fmt.Errorf("invalid hostname")
@@ -172,12 +184,21 @@ func (m *Manager) Ensure(ctx context.Context, hostname string, port int) (Route,
 		}
 	}
 	now := m.now()
+	if !restoredAt.IsZero() && restoredAt.After(now) {
+		restoredAt = now
+	}
+	started := now
+	if !restoredAt.IsZero() {
+		// A restored route keeps the last real request as its idle origin:
+		// republishing must not extend the public commitment.
+		started = restoredAt
+	}
 	created := now
 	if old := m.routes[hostname]; old != nil && !old.CreatedAt.IsZero() {
 		created = old.CreatedAt
 	}
 	target, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
-	e := &entry{Route: Route{Hostname: hostname, Port: port, PublicURL: "https://" + hostname, CreatedAt: created, LastRequestAt: now, Status: StatusUp}, lastUsed: now}
+	e := &entry{Route: Route{Hostname: hostname, Port: port, PublicURL: "https://" + hostname, CreatedAt: created, LastRequestAt: started, Status: StatusUp}, lastUsed: started}
 	e.ctx, e.cancel = context.WithCancel(context.Background())
 	e.proxy = httputil.NewSingleHostReverseProxy(target)
 	director := e.proxy.Director
