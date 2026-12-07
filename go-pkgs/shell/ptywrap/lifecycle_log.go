@@ -94,7 +94,12 @@ func (m *Manager) sessionCounts() (total, running int) {
 	defer m.mu.Unlock()
 	for _, s := range m.sessions {
 		total++
-		if !s.exited {
+		// exited is guarded by s.mu, not m.mu: a concurrent markExited from the
+		// session's readLoop would otherwise race this read.
+		s.mu.Lock()
+		exited := s.exited
+		s.mu.Unlock()
+		if !exited {
 			running++
 		}
 	}

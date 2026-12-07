@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -125,9 +126,6 @@ func (m *Manager) registerSessionWithID(id, name, cwd string, command []string, 
 	}
 	m.mu.Unlock()
 
-	if name == "" {
-		name = "Terminal"
-	}
 	if cwd == "" {
 		cwd = cmd.Dir
 	}
@@ -156,11 +154,51 @@ func (m *Manager) registerSessionWithID(id, name, cwd string, command []string, 
 		s.close()
 		return nil, fmt.Errorf("session already exists: %s", id)
 	}
+	// Resolve the display name in the same critical section that inserts the
+	// session. Choosing it earlier (in the HTTP layer, or before this lock)
+	// would let two concurrent creates read the same name set and both land on
+	// the same "Terminal N". Holding mu across startDefaultShellPTY would
+	// deadlock instead — the PTY is already running by the time we get here.
+	// Callers that want a specific name (ssh, agent-run, terminal new --name)
+	// pass a non-placeholder and keep it verbatim.
+	if isPlaceholderName(name) {
+		name = nextTerminalNameLocked(m.sessions)
+	}
+	s.name = name
 	m.sessions[id] = s
 	m.mu.Unlock()
 
 	go s.readLoop()
 	return s, nil
+}
+
+var placeholderTerminalName = regexp.MustCompile(`^Terminal( [0-9]+)?$`)
+
+// isPlaceholderName reports whether name carries no user intent, so the server
+// may replace it with the next free "Terminal N". An empty name, the bare
+// "Terminal" default, and any "Terminal <digits>" are placeholders; everything
+// else ("SSH Connection", "ssh host", a renamed tab) is kept verbatim.
+func isPlaceholderName(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return true
+	}
+	return placeholderTerminalName.MatchString(trimmed)
+}
+
+// nextTerminalNameLocked returns the lowest free "Terminal N". The caller must
+// hold m.mu, which is what makes concurrent creates pick distinct names.
+func nextTerminalNameLocked(sessions map[string]*session) string {
+	used := make(map[string]bool, len(sessions))
+	for _, s := range sessions {
+		used[s.name] = true
+	}
+	for n := 1; ; n++ {
+		name := fmt.Sprintf("Terminal %d", n)
+		if !used[name] {
+			return name
+		}
+	}
 }
 
 func (m *Manager) get(id string) *session {
