@@ -1,12 +1,15 @@
-// Package watch runs a command when a tree changes, with two guards that matter for
-// expensive commands such as install: the change has to settle (Quiet) and runs stay a
-// minimum distance apart (MinInterval).
+// Package watch runs a command when a tree changes, guarded by one rule: the change has to
+// settle. A quiet window is enough to turn a burst of saves into a single run, so there is
+// no coarser rate limit on top.
 //
-// Nothing is ever diffed: change notifications carry the time they arrived, and the two
-// rules are decided from those timestamps alone. The tree is watched through fsnotify
-// (directories for entries, matching files for writes), so an idle watcher costs nothing.
-// The child process group, the single-flight rule and the failure policy live here too,
-// so every project in the repository behaves the same way.
+// Nothing is ever diffed: change notifications carry the time they arrived, and the rule is
+// decided from those timestamps alone. The tree is watched through fsnotify (directories for
+// entries, matching files for writes), so an idle watcher costs nothing. The child process
+// group, the single-flight rule and the failure policy live here too, so every project in
+// the repository behaves the same way.
+//
+// The first run happens by itself: starting a watcher after a merge, a pull or a checkout
+// would otherwise leave the installed binary stale until the next edit.
 package watch
 
 import (
@@ -38,11 +41,9 @@ type Options struct {
 	// SkipDirs replaces DefaultSkipDirs when non-empty.
 	SkipDirs []string
 
-	// Quiet is how long the tree must be still after the last change. Zero disables it.
+	// Quiet is how long the tree must be still after the last change, including the start
+	// itself. Zero disables it.
 	Quiet time.Duration
-	// MinInterval is the minimum distance between two runs, measured from the end of the
-	// previous one. Zero disables it.
-	MinInterval time.Duration
 
 	// Stdout and Stderr default to the process's own.
 	Stdout, Stderr io.Writer
@@ -50,6 +51,18 @@ type Options struct {
 	Logf func(format string, args ...any)
 	// Now is the clock seam; nil uses time.Now.
 	Now func() time.Time
+}
+
+// Event describes one run.
+type Event struct {
+	// Paths are the last few changed files, relative to the root. Only for logs and for
+	// the command's environment: the decision itself needs nothing but At.
+	Paths []string
+	// At is when the last change was seen (the start, for the first run).
+	At time.Time
+	// Startup marks the first run of a watcher, which Installs what is already on disk
+	// rather than reacting to an edit.
+	Startup bool
 }
 
 // Runner is the thing being watched for: it must return by the time ctx is done, and an
@@ -60,8 +73,9 @@ type Runner func(ctx context.Context, ev Event) error
 // metadata and the trees that hold dependencies or build output.
 var DefaultSkipDirs = []string{".git", "node_modules", "vendor", "dist", "tmp", "external"}
 
-// Run watches, debounces and runs until ctx is done. It returns nil on cancellation and
-// only fails when it cannot watch at all (an unwatchable root, a nil runner).
+// Run watches, debounces and runs until ctx is done. It runs once at startup and then
+// whenever the tree has been quiet after a change. It returns nil on cancellation and only
+// fails when it cannot watch at all (an unwatchable root, a nil runner).
 func Run(ctx context.Context, opts Options, run Runner) error {
 	if strings.TrimSpace(opts.Root) == "" {
 		return errors.New("watch: Root is required")
@@ -81,10 +95,16 @@ func Run(ctx context.Context, opts Options, run Runner) error {
 	}
 	defer src.Close()
 	files, dirs := src.Stats()
-	logf("watching %d files, %d dirs under %s (quiet %s, min interval %s)",
-		files, dirs, opts.Root, opts.Quiet, opts.MinInterval)
+	logf("watching %d files, %d dirs under %s (quiet %s)", files, dirs, opts.Root, opts.Quiet)
 
-	gate := &Gate{Quiet: opts.Quiet, MinInterval: opts.MinInterval}
+	gate := &Gate{Quiet: opts.Quiet}
+	// The tree as it is on disk now is the first thing to run for: a merge, a pull or a
+	// checkout changes files while nothing is watching, and waiting for the next edit would
+	// leave the installed binary stale. Seeding the gate makes that first run follow exactly
+	// the same path as a change, quiet window included.
+	startup := true
+	gate.Changed(now())
+
 	var timer *time.Timer
 	var timerC <-chan time.Time
 	stopTimer := func() {
@@ -113,36 +133,14 @@ func Run(ctx context.Context, opts Options, run Runner) error {
 	// paths, kept for the log and for the command's display.
 	var pendingPaths []string
 	seenPath := map[string]bool{}
-	var pendingAt time.Time
 	var loggedAt time.Time
 
 	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-src.Changed():
-			ev := src.Drain()
-			gate.Changed(ev.At)
-			pendingAt = ev.At
-			// One line per new path: a directory and a file often report the same write.
-			fresh := 0
-			for _, path := range ev.Paths {
-				if !seenPath[path] {
-					seenPath[path] = true
-					pendingPaths = append(pendingPaths, path)
-					fresh++
-				}
-			}
-			if fresh > 0 {
-				logf("change: %s", summarize(pendingPaths))
-			}
-		case <-timerC:
-			timer, timerC = nil, nil
-		}
-
 		stamp := now()
 		due, wait := gate.Due(stamp)
 		if !due {
+			// The wait is armed before blocking: with no event to wake the loop, the quiet
+			// window is the only thing that can start the startup run.
 			if wait > 0 {
 				// One line per waiting window, not one per notification.
 				if next := stamp.Add(wait); loggedAt.IsZero() || next.Sub(loggedAt) > time.Second || loggedAt.Sub(next) > time.Second {
@@ -151,18 +149,46 @@ func Run(ctx context.Context, opts Options, run Runner) error {
 				}
 				schedule(wait)
 			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-src.Changed():
+				ev := src.Drain()
+				gate.Changed(ev.At)
+				startup = false
+				// One line per new path: a directory and a file often report the same write.
+				fresh := 0
+				for _, path := range ev.Paths {
+					if !seenPath[path] {
+						seenPath[path] = true
+						pendingPaths = append(pendingPaths, path)
+						fresh++
+					}
+				}
+				if fresh > 0 {
+					logf("change: %s", summarize(pendingPaths))
+				}
+			case <-timerC:
+				timer, timerC = nil, nil
+			}
 			continue
 		}
 
-		event := Event{Paths: sorted(pendingPaths), At: pendingAt}
-		pendingPaths, seenPath, pendingAt = nil, map[string]bool{}, time.Time{}
+		_, lastChange := gate.Pending()
+		event := Event{Paths: sorted(pendingPaths), At: lastChange, Startup: startup}
+		pendingPaths, seenPath = nil, map[string]bool{}
 		loggedAt = time.Time{}
 
 		started := now()
-		logf("run: start (%d changes)", len(event.Paths))
+		if event.Startup {
+			logf("run: start (startup)")
+		} else {
+			logf("run: start (%d changes)", len(event.Paths))
+		}
 		runErr := run(ctx, event)
 		ended := now()
-		gate.Ran(ended)
+		gate.Ran()
+		startup = false
 		if ctx.Err() != nil {
 			return nil
 		}

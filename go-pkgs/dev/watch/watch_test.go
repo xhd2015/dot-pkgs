@@ -114,6 +114,12 @@ func (r *recorder) count() int {
 	return len(r.events)
 }
 
+func (r *recorder) event(i int) Event {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.events[i]
+}
+
 func (r *recorder) stderr() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -172,66 +178,103 @@ func startRun(t *testing.T, opts Options, run Runner) (context.CancelFunc, chan 
 	return cancel, done
 }
 
-func TestRunWaitsForQuietBeforeRunning(t *testing.T) {
-	fake := useFake(t)
-	r := newRecorder()
-	opts := baseOptions(r)
-	opts.Quiet = 120 * time.Millisecond
-
-	startRun(t, opts, r.runner(false))
-	r.waitLine(t, "watching")
-
-	fake.fire("a.go")
-	time.Sleep(40 * time.Millisecond)
-	fake.fire("b.go") // a second save restarts the quiet window
-
-	r.waitRuns(t, 1)
-	time.Sleep(250 * time.Millisecond)
-	if got := r.count(); got != 1 {
-		t.Fatalf("a burst of two saves must produce one run, got %d", got)
-	}
-	r.mu.Lock()
-	paths := r.events[0].Paths
-	r.mu.Unlock()
-	if len(paths) != 2 {
-		t.Fatalf("the run must carry both changed paths, got %v", paths)
-	}
-}
-
-func TestRunDoesNothingWithoutChanges(t *testing.T) {
+// Starting the watcher is itself the first change: a merge or a pull happened while nothing
+// was watching, so the tree on disk is what should be installed.
+func TestRunRunsOnceAtStartup(t *testing.T) {
 	useFake(t)
 	r := newRecorder()
 	opts := baseOptions(r)
-	opts.Quiet = 10 * time.Millisecond
+	opts.Quiet = 100 * time.Millisecond
 
 	startRun(t, opts, r.runner(false))
 	r.waitLine(t, "watching")
-	time.Sleep(150 * time.Millisecond)
-	if got := r.count(); got != 0 {
-		t.Fatalf("no change means no run, got %d", got)
+	r.waitRuns(t, 1)
+
+	ev := r.event(0)
+	if !ev.Startup {
+		t.Fatalf("the first run must be marked as the startup run: %+v", ev)
+	}
+	if len(ev.Paths) != 0 {
+		t.Fatalf("a startup run reacts to no path, got %v", ev.Paths)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if got := r.count(); got != 1 {
+		t.Fatalf("no change means no second run, got %d", got)
 	}
 }
 
-func TestRunKeepsRunsApart(t *testing.T) {
+// A real change during the startup window takes over: the run is then about that file, and
+// it happens one quiet window after the change, not after the start.
+func TestRunStartupIsRescheduledByAChange(t *testing.T) {
+	fake := useFake(t)
+	r := newRecorder()
+	opts := baseOptions(r)
+	opts.Quiet = 150 * time.Millisecond
+
+	startRun(t, opts, r.runner(false))
+	r.waitLine(t, "watching")
+	fake.fire("a.go")
+
+	r.waitRuns(t, 1)
+	ev := r.event(0)
+	if ev.Startup {
+		t.Fatalf("a change during the startup window makes it an ordinary run: %+v", ev)
+	}
+	if len(ev.Paths) != 1 || ev.Paths[0] != "a.go" {
+		t.Fatalf("paths = %v, want a.go", ev.Paths)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := r.count(); got != 1 {
+		t.Fatalf("a burst of one save must produce one run, got %d", got)
+	}
+}
+
+func TestRunRunsOnChangeAfterTheStartupRun(t *testing.T) {
 	fake := useFake(t)
 	r := newRecorder()
 	opts := baseOptions(r)
 	opts.Quiet = 10 * time.Millisecond
-	opts.MinInterval = 400 * time.Millisecond
 
 	startRun(t, opts, r.runner(false))
 	r.waitLine(t, "watching")
-
-	fake.fire("a.go")
 	r.waitRuns(t, 1)
+
 	fake.fire("b.go")
+	r.waitRuns(t, 2)
+
+	if !r.event(0).Startup {
+		t.Fatalf("run 1 is the startup run")
+	}
+	second := r.event(1)
+	if second.Startup {
+		t.Fatalf("run 2 reacts to an edit, not to the start: %+v", second)
+	}
+	if len(second.Paths) != 1 || second.Paths[0] != "b.go" {
+		t.Fatalf("paths = %v, want b.go", second.Paths)
+	}
+}
+
+// The quiet window is the only guard: two runs close together are allowed as soon as the
+// tree settles twice.
+func TestRunRunsAgainAsSoonAsTheTreeSettlesAgain(t *testing.T) {
+	fake := useFake(t)
+	r := newRecorder()
+	opts := baseOptions(r)
+	opts.Quiet = 10 * time.Millisecond
+
+	startRun(t, opts, r.runner(false))
+	r.waitLine(t, "watching")
+	r.waitRuns(t, 1)
+
+	// Fire again immediately: the second run must not wait for any coarser rate limit.
+	fake.fire("c.go")
 	r.waitRuns(t, 2)
 
 	r.mu.Lock()
 	end1, start2 := r.ends[0], r.starts[1]
 	r.mu.Unlock()
-	if gap := start2.Sub(end1); gap < 350*time.Millisecond {
-		t.Fatalf("runs were %s apart, want about the 400ms interval measured from the end of run one", gap)
+	if gap := start2.Sub(end1); gap > 250*time.Millisecond {
+		t.Fatalf("the second run waited %s after the first: the quiet window is the only guard", gap)
 	}
 }
 
@@ -243,10 +286,9 @@ func TestRunKeepsWatchingAfterAFailure(t *testing.T) {
 
 	startRun(t, opts, r.runner(true))
 	r.waitLine(t, "watching")
+	r.waitRuns(t, 1)
 
 	fake.fire("a.go")
-	r.waitRuns(t, 1)
-	fake.fire("b.go")
 	r.waitRuns(t, 2)
 
 	if !strings.Contains(r.stderr(), "warning: run failed") {
@@ -255,16 +297,17 @@ func TestRunKeepsWatchingAfterAFailure(t *testing.T) {
 }
 
 func TestRunReturnsOnCancellation(t *testing.T) {
-	fake := useFake(t)
+	useFake(t)
 	r := newRecorder()
 	opts := baseOptions(r)
+	opts.Quiet = 5 * time.Second
+
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- Run(ctx, opts, r.runner(false)) }()
 	r.waitLine(t, "watching")
 
-	// A pending burst must not keep Run alive after cancellation.
-	fake.fire("a.go")
+	// A pending startup run must not keep Run alive after cancellation.
 	cancel()
 	select {
 	case err := <-done:

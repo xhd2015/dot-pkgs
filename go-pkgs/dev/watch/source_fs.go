@@ -12,16 +12,6 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-// Event is one batch of changes, as the watcher saw them. At is when the last one
-// arrived: the quiet window and the interval gate are both measured from timestamps, so
-// no file is ever read or compared to decide whether something changed.
-type Event struct {
-	// Paths are the last few changed files, relative to the root. Only for logs and for
-	// the command's environment: the decision itself needs nothing but At.
-	Paths []string
-	At    time.Time
-}
-
 // source is where change notifications come from. It is an interface so tests can drive
 // the loop without a filesystem, and so a platform without fsnotify can supply its own.
 type source interface {
