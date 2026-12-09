@@ -61,6 +61,12 @@ export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>
       graph = new Graph(el)
       graph.setEnabled(false)
       graph.setHtmlLabels(htmlLabels)
+      // maxGraph keeps mxGraph's legacy defaults — a brown vertex label, a blue
+      // edge label — while a draw.io author sees black unless the file chose a
+      // color. Paint what the file's author saw.
+      const sheet = graph.getStylesheet()
+      sheet.getDefaultVertexStyle().fontColor = '#000000'
+      sheet.getDefaultEdgeStyle().fontColor = '#000000'
       new ModelXmlSerializer(graph.getDataModel()).import(modelXml)
       if (fitMode === 'legacy') {
         const bounds = graph.getGraphBounds()
