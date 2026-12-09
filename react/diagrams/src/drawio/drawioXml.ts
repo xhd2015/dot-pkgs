@@ -50,3 +50,70 @@ export function inflateDrawioPayload(payload: string): string {
   }
   return text.trim()
 }
+
+/**
+ * Turn every label into plain text.
+ *
+ * draw.io stores labels as HTML — `html=1` is the default in its own editor, and
+ * Shift+Enter writes `<br>`. A renderer that puts a label into the page as HTML
+ * is therefore executing markup from a file anyone can hand the host: a label
+ * reading `<img src=x onerror=…>` runs script in the host's origin. Turning HTML
+ * labels off makes maxGraph draw SVG text, but it also draws the tags
+ * literally, so `<br>` becomes visible in the middle of a label.
+ *
+ * This is the bridge: keep the line breaks and the text, drop the markup. The
+ * result is escaped back into the attribute, so no tag can survive — the worst
+ * a missed construct can leave behind is more text.
+ */
+export function plainLabelModel(modelXml: string): string {
+  return modelXml.replace(/(\bvalue=")([^"]*)(")/g, (_all, open: string, raw: string, close: string) =>
+    open + encodeAttribute(htmlToText(decodeEntities(raw))) + close,
+  )
+}
+
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+}
+
+function decodeEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (all, name: string) => {
+    if (name[0] === '#') {
+      const hex = name[1] === 'x' || name[1] === 'X'
+      const code = hex ? Number.parseInt(name.slice(2), 16) : Number.parseInt(name.slice(1), 10)
+      if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return ''
+      return String.fromCodePoint(code)
+    }
+    return NAMED_ENTITIES[name.toLowerCase()] ?? all
+  })
+}
+
+function htmlToText(html: string): string {
+  return html
+    // The content of these is code, not a label: dropping the tags alone would
+    // leave the script's own body on screen.
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    // A block ends the line it holds, the way it does in the browser. draw.io
+    // wraps every line of a multi-line label in its own <div>, so a pair of
+    // them is one line break, not two: `</div><div>` collapses first.
+    .replace(/<\/(div|p|li|tr)\s*>\s*<(div|p|li|tr)\b[^>]*>/gi, '\n')
+    .replace(/<\/?(div|p|li|tr)\b[^>]*>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+function encodeAttribute(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/\n/g, '&#10;')
+}

@@ -1,7 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { Graph, InternalEvent, ModelXmlSerializer, type FitPlugin } from '@maxgraph/core'
 import '@maxgraph/core/css/common.css'
-import { extractMxGraphModel } from './drawioXml'
+import { extractMxGraphModel, plainLabelModel } from './drawioXml'
 import type { DrawioFitMode } from './drawioViewport'
 import { attachDrawioViewport, type DrawioDiagramHandle } from './drawioViewportController'
 import './DrawioDiagram.css'
@@ -10,12 +10,24 @@ export type DrawioDiagramProps = {
   xml: string
   fitMode?: DrawioFitMode
   interactive?: boolean
+  /**
+   * Draw labels as HTML, the way draw.io stores them. On by default, which is
+   * what a diagram file expects.
+   *
+   * Off turns every label into plain SVG text. A host that shows files it did
+   * not write — a viewer for any file in a checkout — must pass `false`: label
+   * HTML reaches the page as `innerHTML`, so a label may carry
+   * `<img onerror=…>` and run script in the host's origin. The flag is the
+   * renderer's only decision about *content*; parsing and drawing are the same
+   * either way.
+   */
+  htmlLabels?: boolean
   ariaLabel?: string
   onReady?: (ready: boolean) => void
 }
 
 export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>(function DrawioDiagram(
-  { xml, fitMode = 'legacy', interactive = false, ariaLabel = 'Drawio 图表', onReady }, ref,
+  { xml, fitMode = 'legacy', interactive = false, htmlLabels = true, ariaLabel = 'Drawio 图表', onReady }, ref,
 ) {
   const host = useRef<HTMLDivElement>(null)
   const controls = useRef<DrawioDiagramHandle | null>(null)
@@ -41,11 +53,14 @@ export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>
     const trimmed = xml.trim()
     if (!trimmed) return
     try {
-      const modelXml = extractMxGraphModel(trimmed)
+      const model = extractMxGraphModel(trimmed)
+      // HTML labels reach the page as innerHTML, so a host that shows files it
+      // did not write turns them into text (and keeps their line breaks).
+      const modelXml = htmlLabels ? model : plainLabelModel(model)
       InternalEvent.disableContextMenu(el)
       graph = new Graph(el)
       graph.setEnabled(false)
-      graph.setHtmlLabels(true)
+      graph.setHtmlLabels(htmlLabels)
       new ModelXmlSerializer(graph.getDataModel()).import(modelXml)
       if (fitMode === 'legacy') {
         const bounds = graph.getGraphBounds()
@@ -65,7 +80,7 @@ export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>
       viewport?.destroy()
       graph?.destroy()
     }
-  }, [xml, fitMode, interactive, onReady])
+  }, [xml, fitMode, interactive, htmlLabels, onReady])
 
   return (
     <div className="dpd-drawio-shell" data-fit={fitMode}>
