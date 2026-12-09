@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
 const (
@@ -77,10 +76,10 @@ func (a *Allocator) Next(min int64) (int64, error) {
 		return 0, fmt.Errorf("open id lock: %w", err)
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockExclusive(lock); err != nil {
 		return 0, fmt.Errorf("lock id allocator: %w", err)
 	}
-	defer func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) }()
+	defer unlock(lock)
 
 	last, err := a.readLast()
 	if err != nil {

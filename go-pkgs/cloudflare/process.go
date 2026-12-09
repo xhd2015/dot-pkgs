@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -118,7 +117,7 @@ func StartProcess(configPath, tunnelName, protocol string, log *os.File) (*Proce
 
 func (p *Process) spawn(log *os.File) error {
 	cmd := startCommand(p.configPath, p.tunnelName, p.protocol)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcessGroup(cmd)
 	if log != nil {
 		cmd.Stdout = log
 		cmd.Stderr = log
@@ -229,15 +228,14 @@ func (p *Process) Stop() error {
 	pid := int(p.pid.Load())
 	p.mu.Unlock()
 	if pid > 0 {
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
-		_ = syscall.Kill(pid, syscall.SIGTERM)
+		killGroup(pid, false)
 	}
 	if p.done != nil {
 		select {
 		case <-p.done:
 		case <-time.After(5 * time.Second):
 			if pid > 0 {
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				killGroup(pid, true)
 			}
 			<-p.done
 		}
@@ -275,7 +273,7 @@ func processAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	if err := syscall.Kill(pid, 0); err != nil {
+	if !aliveLive(pid) {
 		return false
 	}
 	return !processZombie(pid)

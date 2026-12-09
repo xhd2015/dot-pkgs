@@ -12,7 +12,6 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/creack/pty"
@@ -165,7 +164,7 @@ func runBridge(conn *websocket.Conn, stdin io.Reader, stdout io.Writer) error {
 		_ = sendTerminalResize(writer, stdoutFile)
 		if hasTTY {
 			sigWinch := make(chan os.Signal, 1)
-			signal.Notify(sigWinch, syscall.SIGWINCH)
+			signal.Notify(sigWinch, winchSignals()...)
 			defer signal.Stop(sigWinch)
 			go func() {
 				for range sigWinch {

@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"syscall"
 
 	"github.com/gorilla/websocket"
 	"golang.org/x/term"
@@ -107,7 +106,7 @@ func RunExec(c *Client, opts ExecOptions) (int, error) {
 		if stdoutFile, ok := stdout.(*os.File); ok {
 			_ = sendTerminalResize(writer, stdoutFile)
 			sigWinch := make(chan os.Signal, 1)
-			signal.Notify(sigWinch, syscall.SIGWINCH)
+			signal.Notify(sigWinch, winchSignals()...)
 			defer signal.Stop(sigWinch)
 			go func() {
 				for range sigWinch {

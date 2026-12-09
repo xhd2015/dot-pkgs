@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 )
 
 var (
@@ -96,11 +95,12 @@ func tryPersistConnectorPID(managedDir string, pid int) {
 		return
 	}
 	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	locked, err := tryLockFile(f)
+	if err != nil || !locked {
 		// Attach still holds the managed-dir flock and will SaveTunnelState.
 		return
 	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	defer unlockFile(f)
 	st, err := LoadTunnelState(managedDir)
 	if err != nil || st == nil {
 		return

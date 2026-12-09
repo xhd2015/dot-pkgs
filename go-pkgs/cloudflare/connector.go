@@ -20,7 +20,7 @@ var (
 		if pid == 0 {
 			return nil
 		}
-		return syscall.Kill(pid, sig)
+		return killWithSignal(pid, sig)
 	}
 	listConfigPIDs = defaultListConfigPIDs
 )
