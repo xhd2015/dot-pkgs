@@ -231,7 +231,9 @@ func classify(r rune, cfg config) charClass {
 }
 
 func bonusFor(prev, class charClass, cfg config) int {
-	if class > charDelimiter {
+	// fzf awards the boundary bonus to a delimiter character too, so the
+	// comparison is against charNonWord, not charDelimiter.
+	if class > charNonWord {
 		switch prev {
 		case charWhite:
 			if cfg.pathScheme {
