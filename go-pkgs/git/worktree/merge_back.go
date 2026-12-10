@@ -45,6 +45,10 @@ type MergeBackPlan struct {
 	Commands     []PlannedCommand
 	NeedsConfirm bool
 	TargetLabel  string
+	// keepPaused leaves a conflicting replay in progress instead of aborting
+	// it. It is not part of the printed plan: it changes what happens on
+	// failure, not what the plan intends to do.
+	keepPaused bool
 }
 
 // MergeBackOptions configures a merge-back operation.
@@ -82,6 +86,13 @@ type MergeBackOptions struct {
 	// commits. A replay flattens those merges, so a caller whose users expect
 	// their branch topology preserved sets this and reports the refusal.
 	RefuseMergeInRange bool
+
+	// KeepRebaseOnConflict leaves a replay paused when it conflicts, instead of
+	// aborting it. A CLI wants the abort: a half-replayed checkout is a trap on
+	// the next command. An interactive caller that offers the user a conflict
+	// resolver wants the pause, because aborting throws away the conflict set it
+	// would have shown. Either way the checkout is left in a known state.
+	KeepRebaseOnConflict bool
 
 	// Stdout receives dry-run plan listing. nil uses os.Stdout.
 	Stdout io.Writer
@@ -241,6 +252,7 @@ func MergeBack(opts MergeBackOptions) (*MergeBackResult, error) {
 	}
 
 	plan, err := buildMergeBackPlan(mergeBackPlanInput{
+		keepPaused: opts.KeepRebaseOnConflict,
 		relation:    relation,
 		branch:      mergeRef,
 		sourcePath:  sourceAbs,
@@ -598,6 +610,7 @@ func random8() string {
 }
 
 type mergeBackPlanInput struct {
+	keepPaused  bool
 	relation    string
 	branch      string
 	sourcePath  string
@@ -747,7 +760,7 @@ func executePlan(plan MergeBackPlan) (int, error) {
 		if cmd.Done {
 			continue // already ran while the plan was decided
 		}
-		count, err := runPlannedCommand(cmd, plan.Relation)
+		count, err := runPlannedCommandOpts(cmd, plan.Relation, plan.keepPaused)
 		if err != nil {
 			return resolved, err
 		}
@@ -762,8 +775,13 @@ func executePlan(plan MergeBackPlan) (int, error) {
 // on-conflict can resolve its own generated-file conflicts; every other command
 // is a plain git invocation.
 func runPlannedCommand(cmd PlannedCommand, relation string) (int, error) {
+	return runPlannedCommandOpts(cmd, relation, false)
+}
+
+// runPlannedCommandOpts is runPlannedCommand with the paused-rebase policy.
+func runPlannedCommandOpts(cmd PlannedCommand, relation string, keepPaused bool) (int, error) {
 	if len(cmd.Args) > 0 && cmd.Args[0] == "rebase" {
-		return runPlannedRebase(cmd, relation)
+		return runPlannedRebaseOpts(cmd, relation, keepPaused)
 	}
 	fullArgs := append([]string{"-C", cmd.Dir}, cmd.Args...)
 	logGitVerbose(fullArgs)
@@ -786,6 +804,15 @@ func runPlannedCommand(cmd PlannedCommand, relation string) (int, error) {
 // command gets either the replay or its original commits — never a checkout
 // parked mid-replay that a later command would build on.
 func runPlannedRebase(cmd PlannedCommand, relation string) (int, error) {
+	return runPlannedRebaseOpts(cmd, relation, false)
+}
+
+// runPlannedRebaseOpts is runPlannedRebase with the paused-rebase policy. When
+// keepPaused is set and the replay stopped on conflicts, the rebase is left in
+// progress and reported as a paused outcome so an interactive caller can show
+// the conflict set; the error is still non-nil so no caller mistakes it for a
+// completed land.
+func runPlannedRebaseOpts(cmd PlannedCommand, relation string, keepPaused bool) (int, error) {
 	logGitVerbose(append([]string{"-C", cmd.Dir}, cmd.Args...))
 	var output strings.Builder
 	outcome, err := rebasehook.Run(context.Background(), rebasehook.Options{
@@ -795,6 +822,10 @@ func runPlannedRebase(cmd PlannedCommand, relation string) (int, error) {
 		Stderr: &output,
 	})
 	if err != nil || outcome.Paused {
+		if keepPaused && (err == nil || len(outcome.Conflicts) > 0) {
+			// Leave the replay in progress: the caller offered a resolver.
+			return 0, fmt.Errorf("rebase paused on %d conflicted path(s) in %s", len(outcome.Conflicts), cmd.Dir)
+		}
 		aborted := abortRebase(cmd.Dir)
 		var reason error
 		if err != nil {
