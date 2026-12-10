@@ -356,6 +356,7 @@ func mergeBackViaTmpWorktree(
 		Branch:       branch,
 		TargetLabel:  targetLabelStr,
 		NeedsConfirm: true,
+		keepPaused:   opts.KeepRebaseOnConflict,
 		Commands: []PlannedCommand{
 			{Dir: tmpPath, Args: []string{"rebase", targetHEAD}},
 			{Dir: targetAbs, Args: []string{"merge", "--ff-only", tmpBranch}},
@@ -641,6 +642,7 @@ func buildMergeBackPlan(in mergeBackPlanInput) (MergeBackPlan, error) {
 		Branch:       in.branch,
 		TargetLabel:  in.targetLabel,
 		NeedsConfirm: in.relation == "ahead" || in.relation == "diverged",
+		keepPaused:   in.keepPaused,
 	}
 
 	switch in.relation {
