@@ -22,10 +22,25 @@ The ported parts are, all under react/diagrams/src/drawio/:
                                  classes; the drawing code is unchanged.
   drawio-default-styles.ts       draw.io's src/main/webapp/styles/default.xml,
                                  verbatim.
+  perimeters.ts                 draw.io's edge perimeters from
+                                 src/main/webapp/js/grapheditor/Shapes.js,
+                                 bodies verbatim.
   stencils/packs.generated.ts    draw.io's stencil packs from
                                  https://app.diagrams.net/stencils/<pack>.xml,
                                  verbatim.
+  rough.ts                      draw.io's rough.js canvas wrapper
+                                 (Editor.createRoughCanvas and RoughCanvas),
+                                 ported from its bundle.
   mx-compat.ts, drawioStyles.ts, The glue that registers the above with
-  shapes.ts, stencils/, sketch.ts maxGraph. Original work.
+  shapes.ts, drawioObjects.ts,   maxGraph. Original work.
+  stencils/, sketch.ts
+
+rough.js
+    Copyright (c) 2019 Preet Shihn
+    Licensed under the MIT License.
+    https://github.com/pshihn/rough
+
+  Used by rough.ts for the `sketch` style. rough.js is the only third-party code
+  here that is not Apache-2.0; it is consumed as the `roughjs` npm dependency.
 
 Regenerate with the scripts in react/diagrams/script/.

@@ -96,6 +96,11 @@ export const mxConstants = {
     LINE_ARCSIZE: 20,
     RECTANGLE_ROUNDING_FACTOR: 0.15,
     STYLE_ALIGN: 'align',
+    STYLE_DIRECTION: 'direction',
+    STYLE_FLIPH: 'flipH',
+    STYLE_FLIPV: 'flipV',
+    DIRECTION_NORTH: 'north',
+    DIRECTION_SOUTH: 'south',
     STYLE_ARCSIZE: 'arcSize',
     STYLE_FILLCOLOR: 'fillColor',
     STYLE_FIX_DASH: 'fixDash',
@@ -221,4 +226,125 @@ export const mxUtils = {
     hasResourceReference: (value: unknown): boolean => typeof value === 'string' && value.indexOf('${') >= 0,
     parseCssFontFamily: (fontFamily: unknown): string =>
         typeof fontFamily === 'string' && fontFamily ? fontFamily : mxConstants.DEFAULT_FONTFAMILY,
+    /** A view coordinate scaled for a terminal (draw.io's perimeters read it). */
+    unscale: (value: number, scale: number): number => value / scale,
+
+    /**
+     * The intersection of two segments, or null. mxGraph's helper; draw.io's
+     * outline perimeter probes a polygon with it.
+     */
+    intersection: function intersection(
+        x0: number, y0: number, x1: number, y1: number,
+        x2: number, y2: number, x3: number, y3: number,
+    ): Point | null {
+        const denom = (y3 - y2) * (x1 - x0) - (x3 - x2) * (y1 - y0);
+        if (denom === 0) return null;
+        const ua = ((x3 - x2) * (y0 - y2) - (y3 - y2) * (x0 - x2)) / denom;
+        const ub = ((x1 - x0) * (y0 - y2) - (y1 - y0) * (x0 - x2)) / denom;
+        if (ua < 0 || ua > 1 || ub < 0 || ub > 1) return null;
+        return new Point(x0 + ua * (x1 - x0), y0 + ua * (y1 - y0));
+    },
+
+    /** The first point where the ray center→point leaves the polygon. */
+    getPerimeterPoint: function getPerimeterPoint(pts: Point[], center: Point, point: Point): Point | null {
+        let best: { point: Point; distance: number } | null = null;
+        for (let index = 0; index < pts.length - 1; index++) {
+            const hit = mxUtils.intersection(
+                pts[index].x, pts[index].y, pts[index + 1].x, pts[index + 1].y,
+                center.x, center.y, point.x, point.y,
+            );
+            if (!hit) continue;
+            const distance = (point.x - hit.x) ** 2 + (point.y - hit.y) ** 2;
+            if (!best || distance < best.distance) best = { point: hit, distance };
+        }
+        return best ? best.point : null;
+    },
+
+    /** Adds margins to a rectangle and rotates them for the cell's direction. */
+    getDirectedBounds: function getDirectedBounds(
+        rect: Rectangle,
+        margin: Rectangle,
+        style: Record<string, unknown> | null,
+        flipH?: boolean,
+        flipV?: boolean,
+    ): Rectangle {
+        const direction = String(getValue(style, mxConstants.STYLE_DIRECTION, mxConstants.DIRECTION_EAST));
+        const horizontalFlip = flipH ?? Boolean(getValue(style, mxConstants.STYLE_FLIPH, false));
+        const verticalFlip = flipV ?? Boolean(getValue(style, mxConstants.STYLE_FLIPV, false));
+        const m = new Rectangle(
+            Math.round(Math.max(0, Math.min(rect.width, margin.x))),
+            Math.round(Math.max(0, Math.min(rect.height, margin.y))),
+            Math.round(Math.max(0, Math.min(rect.width, margin.width))),
+            Math.round(Math.max(0, Math.min(rect.height, margin.height))),
+        );
+        if ((verticalFlip && (direction === mxConstants.DIRECTION_SOUTH || direction === mxConstants.DIRECTION_NORTH)) ||
+            (horizontalFlip && (direction === mxConstants.DIRECTION_EAST || direction === mxConstants.DIRECTION_WEST))) {
+            const temporary = m.x;
+            m.x = m.width;
+            m.width = temporary;
+        }
+        if ((horizontalFlip && (direction === mxConstants.DIRECTION_SOUTH || direction === mxConstants.DIRECTION_NORTH)) ||
+            (verticalFlip && (direction === mxConstants.DIRECTION_EAST || direction === mxConstants.DIRECTION_WEST))) {
+            const temporary = m.y;
+            m.y = m.height;
+            m.height = temporary;
+        }
+        let directed = new Rectangle(m.x, m.y, m.width, m.height);
+        if (direction === mxConstants.DIRECTION_SOUTH) {
+            directed = new Rectangle(m.height, m.x, m.y, m.width);
+        } else if (direction === mxConstants.DIRECTION_WEST) {
+            directed = new Rectangle(m.width, m.height, m.x, m.y);
+        } else if (direction === mxConstants.DIRECTION_NORTH) {
+            directed = new Rectangle(m.y, m.width, m.height, m.x);
+        }
+        return new Rectangle(
+            rect.x + directed.x,
+            rect.y + directed.y,
+            rect.width - directed.width - directed.x,
+            rect.height - directed.height - directed.y,
+        );
+    },
+};
+
+/** The subset of mxPerimeter the ported draw.io perimeters call into. */
+export const mxPerimeter = {
+    RectanglePerimeter: function rectanglePerimeter(
+        bounds: Rectangle,
+        _vertex: unknown,
+        next: Point,
+        orthogonal: boolean,
+    ): Point {
+        const cx = bounds.getCenterX();
+        const cy = bounds.getCenterY();
+        const dx = next.x - cx;
+        const dy = next.y - cy;
+        const alpha = Math.atan2(dy, dx);
+        const pi = Math.PI;
+        const pi2 = Math.PI / 2;
+        const beta = pi2 - alpha;
+        const t = Math.atan2(bounds.height, bounds.width);
+        const point = new Point(0, 0);
+        if (alpha < -pi + t || alpha > pi - t) {
+            point.x = bounds.x;
+            point.y = cy - (bounds.width * Math.tan(alpha)) / 2;
+        } else if (alpha < -t) {
+            point.y = bounds.y;
+            point.x = cx - (bounds.height * Math.tan(beta)) / 2;
+        } else if (alpha < t) {
+            point.x = bounds.x + bounds.width;
+            point.y = cy + (bounds.width * Math.tan(alpha)) / 2;
+        } else {
+            point.y = bounds.y + bounds.height;
+            point.x = cx + (bounds.height * Math.tan(beta)) / 2;
+        }
+        if (orthogonal) {
+            if (next.x >= bounds.x && next.x <= bounds.x + bounds.width) point.x = next.x;
+            else if (next.y >= bounds.y && next.y <= bounds.y + bounds.height) point.y = next.y;
+            if (next.x < bounds.x) point.x = bounds.x;
+            else if (next.x > bounds.x + bounds.width) point.x = bounds.x + bounds.width;
+            if (next.y < bounds.y) point.y = bounds.y;
+            else if (next.y > bounds.y + bounds.height) point.y = bounds.y + bounds.height;
+        }
+        return point;
+    },
 };

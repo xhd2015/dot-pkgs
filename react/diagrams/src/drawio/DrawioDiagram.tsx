@@ -4,6 +4,7 @@ import '@maxgraph/core/css/common.css'
 import { applyDrawioStyles, registerDrawioShapeAliases } from './drawioStyles'
 import { registerDrawioShapes } from './shapes'
 import { installDrawioSketch } from './sketch'
+import { decodeLinkStyleValue, normalizeDrawioObjects } from './drawioObjects'
 import { extractMxGraphModel, plainLabelModel } from './drawioXml'
 import type { DrawioFitMode } from './drawioViewport'
 import { attachDrawioViewport, type DrawioDiagramHandle } from './drawioViewportController'
@@ -73,7 +74,9 @@ export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>
     const trimmed = xml.trim()
     if (!trimmed) return cleanup
     try {
-      const model = extractMxGraphModel(trimmed)
+      // `<object>` wrappers carry the label and the link; fold them into the
+      // mxCell before anything reads the model.
+      const model = normalizeDrawioObjects(extractMxGraphModel(trimmed))
       // HTML labels reach the page as innerHTML, so a host that shows files it
       // did not write turns them into text (and keeps their line breaks).
       const modelXml = htmlLabels ? model : plainLabelModel(model)
@@ -118,7 +121,7 @@ export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>
           if (!graph) return
           const bounds = el.getBoundingClientRect()
           const cell = graph.getCellAt(event.clientX - bounds.left, event.clientY - bounds.top)
-          const link = String((cell?.getStyle() as Record<string, unknown> | undefined)?.link ?? '')
+          const link = decodeLinkStyleValue(String((cell?.getStyle() as Record<string, unknown> | undefined)?.link ?? ''))
           const url = safeLink(link)
           if (url) onLink(url)
         }

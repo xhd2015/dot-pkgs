@@ -2,8 +2,8 @@
  * The draw.io shape registry and the names it draws.
  * Run: bun src/drawio/shapes.test.ts
  */
-import { registerDefaultShapes, ShapeRegistry } from '@maxgraph/core'
-import { drawioShapeNames, registerDrawioShapes } from './shapes'
+import { PerimeterRegistry, registerDefaultPerimeters, registerDefaultShapes, ShapeRegistry } from '@maxgraph/core'
+import { drawioPerimeterNames, drawioShapeNames, registerDrawioShapes } from './shapes'
 import { registerDrawioShapeAliases } from './drawioStyles'
 
 let failed = 0
@@ -17,8 +17,9 @@ function assert(cond: unknown, msg: string) {
   }
 }
 
-// `Graph` registers maxGraph's own shapes; the module alone does not.
+// `Graph` registers maxGraph's own shapes and perimeters; the module alone does not.
 registerDefaultShapes()
+registerDefaultPerimeters()
 registerDrawioShapes()
 registerDrawioShapeAliases()
 
@@ -35,6 +36,15 @@ assert(ShapeRegistry.get('mxgraph.basic.document') == null, 'stencil names are n
 for (const name of ['rectangle', 'ellipse', 'rhombus', 'cloud', 'actor']) {
   assert(ShapeRegistry.get(name) != null, `keeps ${name}`)
 }
+
+// Perimeters: an edge must be able to leave a trapezoid or a parallelogram
+// through its slanted side, not through the bounding box.
+const perimeters = drawioPerimeterNames()
+for (const name of ['trapezoidPerimeter', 'parallelogramPerimeter', 'stepPerimeter', 'calloutPerimeter', 'lifelinePerimeter', 'hexagonPerimeter2', 'outlinePerimeter', 'centerPerimeter']) {
+  assert(perimeters.includes(name), `registers ${name}`)
+  assert(PerimeterRegistry.get(name) != null, `draws ${name}`)
+}
+assert(PerimeterRegistry.get('rectanglePerimeter') != null, 'keeps rectanglePerimeter')
 
 if (failed > 0) {
   console.error(`\n${failed} assertion(s) failed`)

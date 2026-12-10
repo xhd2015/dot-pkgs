@@ -12,6 +12,7 @@
  */
 import { RectangleShape, Shape, type AbstractCanvas2D } from '@maxgraph/core';
 import { mxConstants, mxUtils } from './mx-compat';
+import { RoughCanvas } from './rough';
 
 type Point = { x: number; y: number };
 
@@ -136,7 +137,14 @@ class HandJiggle {
     }
 }
 
-type JiggleCanvas = AbstractCanvas2D & { handJiggle?: HandJiggle };
+/** draw.io's `createComicCanvas`: the jiggle amount a cell asks for. */
+function jiggleAmount(style: unknown): number {
+    const amount = Number(styleValue(style, 'jiggle') ?? DEFAULT_JIGGLE);
+    return Number.isFinite(amount) ? amount : DEFAULT_JIGGLE;
+}
+
+type Jiggle = HandJiggle | RoughCanvas;
+type JiggleCanvas = AbstractCanvas2D & { handJiggle?: Jiggle };
 
 function styleValue(style: unknown, key: string): string | null {
     if (!style || typeof style !== 'object') return null;
@@ -159,7 +167,9 @@ RectangleShape.prototype.paintBackground = function paintBackground(
     h: number,
 ): void {
     const jiggle = (c as JiggleCanvas).handJiggle;
-    if (!jiggle) {
+    // The rough canvas records `rect()` itself, so a sketch keeps the plain
+    // rectangle path; only the comic jiggle needs an explicit polygon.
+    if (!(jiggle instanceof HandJiggle)) {
         rectanglePaint.call(this, c, x, y, w, h);
         return;
     }
@@ -199,8 +209,12 @@ RectangleShape.prototype.paintBackground = function paintBackground(
 let installed = false;
 
 /**
- * Patches the shape lifecycle once, the way draw.io patches mxShape: a `comic`
- * cell paints through a jittering canvas, and the canvas is restored after.
+ * Patches the shape lifecycle once, the way draw.io patches mxShape: a style
+ * with `sketch` or `comic` paints through a different canvas, and the canvas is
+ * restored after the shape is done.
+ *
+ * `sketch=1` uses rough.js (`RoughCanvas`); `sketchStyle=comic` and the older
+ * `comic=1` use the jittering `HandJiggle`.
  */
 export function installDrawioSketch(): void {
     if (installed) return;
@@ -211,9 +225,17 @@ export function installDrawioSketch(): void {
         shapeBeforePaint.call(this, c);
         const canvas = c as JiggleCanvas;
         if (canvas.handJiggle != null) return;
-        if (this.outline || styleValue(this.style, 'comic') === null || styleValue(this.style, 'comic') === '0') return;
-        const jiggle = Number(styleValue(this.style, 'jiggle') ?? DEFAULT_JIGGLE);
-        canvas.handJiggle = new HandJiggle(c, Number.isFinite(jiggle) ? jiggle : DEFAULT_JIGGLE);
+        if (this.outline || this.style == null) return;
+        const sketch = styleValue(this.style, 'sketch') ?? '0';
+        if (sketch !== '0') {
+            const sketchStyle = styleValue(this.style, 'sketchStyle') ?? 'rough';
+            canvas.handJiggle = sketchStyle === 'comic'
+                ? new HandJiggle(c, jiggleAmount(this.style))
+                : new RoughCanvas(c as never, this as never);
+            return;
+        }
+        const comic = styleValue(this.style, 'comic') ?? '0';
+        if (comic !== '0') canvas.handJiggle = new HandJiggle(c, jiggleAmount(this.style));
     };
 
     const shapeAfterPaint = Shape.prototype.afterPaint;
@@ -226,9 +248,14 @@ export function installDrawioSketch(): void {
     };
 }
 
-/** True when the model asks for the style this port covers. */
+/** True when the model asks for either hand-drawn style. */
+export function modelUsesSketch(modelXml: string): boolean {
+    return /(?:^|[;"'\s])sketch=[^;"'\s]*(?:[1-9])/.test(modelXml) || modelUsesComic(modelXml);
+}
+
+/** True when the model asks for the comic style this port covers. */
 export function modelUsesComic(modelXml: string): boolean {
-    return /comic=[^;"]*[1-9]/.test(modelXml);
+    return /comic=[^;"']*[1-9]/.test(modelXml);
 }
 
 export type { Point };
