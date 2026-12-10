@@ -90,6 +90,7 @@ import (
 	"bytes"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/xhd2015/doctest/session"
 	"github.com/xhd2015/dot-pkgs/go-pkgs/git/worktree"
@@ -101,12 +102,20 @@ type Request struct {
 	SourcePath string
 	DryRun     bool
 	Remove     bool
-	Stdout     *bytes.Buffer
+	// RequiredFetch asks for a fatal fetch failure, as --fetch does on a CLI.
+	RequiredFetch bool
+	// FetchTimeout overrides the fetch budget. Zero keeps the package default.
+	FetchTimeout time.Duration
+	Stdout        *bytes.Buffer
+	Stderr        *bytes.Buffer
 }
 
 type Response struct {
 	Action string
 	Err    string
+	// Elapsed is how long MergeBack took. A bounded fetch must return near its
+	// budget instead of waiting for the remote to give up on its own.
+	Elapsed time.Duration
 }
 
 func Run(t *testing.T, d *session.Doctest, req *Request) (*Response, error) {
@@ -119,16 +128,25 @@ func Run(t *testing.T, d *session.Doctest, req *Request) (*Response, error) {
 			return true, nil
 		},
 	}
+	if req.RequiredFetch {
+		opts.FetchFailure = worktree.FetchFail
+	}
+	opts.FetchTimeout = req.FetchTimeout
 	if req.Stdout != nil {
 		opts.Stdout = req.Stdout
 	}
+	if req.Stderr != nil {
+		opts.Stderr = req.Stderr
+	}
+	started := time.Now()
 	result, err := worktree.MergeBack(opts)
+	elapsed := time.Since(started)
 	if err != nil {
-		return &Response{Err: err.Error()}, nil
+		return &Response{Err: err.Error(), Elapsed: elapsed}, nil
 	}
 	if result == nil {
-		return &Response{}, nil
+		return &Response{Elapsed: elapsed}, nil
 	}
-	return &Response{Action: result.Action}, nil
+	return &Response{Action: result.Action, Elapsed: elapsed}, nil
 }
 ```

@@ -1,13 +1,21 @@
 # Scenario
 
-**Feature**: origin exists but remote branch missing → fetch fails
+**Feature**: origin exists but the remote branch is missing
 
 ```
-empty bare origin (no master) -> fetch error
+empty bare origin (no master) + soft fetch
+  -> fetch fails -> warning, main-sync skipped
+  -> the land still happens on the local tracking ref
 ```
+
+A soft fetch is advisory: an unreachable upstream does not stop a land, because
+the land never needs the upstream to exist. The warning is what tells the
+operator main may be behind. See the sibling `required/` leaf for the fatal
+shape a CLI `--fetch` asks for.
 
 ```go
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 
@@ -38,6 +46,7 @@ func Setup(t *testing.T, d *session.Doctest, req *Request) error {
 
 	req.MainRepo = mainRepo
 	req.SourcePath = featureWT
+	req.Stderr = &bytes.Buffer{}
 	return nil
 }
 ```

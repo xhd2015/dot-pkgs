@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +28,10 @@ var ErrConfirmationRequired = errors.New("stdin is not a terminal; cannot prompt
 type PlannedCommand struct {
 	Dir  string   // -C argument
 	Args []string // git subcommand args (without the "git" prefix)
+	// Done marks a command that already ran while the plan was being decided.
+	// It stays in the plan so the printed plan names every command that touched
+	// the repository, but executing the plan must skip it.
+	Done bool
 }
 
 func (c PlannedCommand) String() string {
@@ -61,8 +66,28 @@ type MergeBackOptions struct {
 	// Empty uses a product-neutral default ("merge-back"), not "wrk-merge-back".
 	StashLabel string
 
+	// FetchTimeout bounds the pre-land fetch of main's upstream. Zero uses the
+	// package default for FetchFailure (5s advisory, 60s required).
+	FetchTimeout time.Duration
+
+	// FetchFailure decides what an unreachable upstream means: FetchWarn skips
+	// the refresh and lands anyway, FetchFail stops the land.
+	FetchFailure FetchFailureMode
+
+	// NoFetch turns the refresh off entirely (wrk --no-fetch): no fetch, no
+	// replay, not even a warning.
+	NoFetch bool
+
+	// RefuseMergeInRange rejects a replay of a branch whose range contains merge
+	// commits. A replay flattens those merges, so a caller whose users expect
+	// their branch topology preserved sets this and reports the refusal.
+	RefuseMergeInRange bool
+
 	// Stdout receives dry-run plan listing. nil uses os.Stdout.
 	Stdout io.Writer
+
+	// Stderr receives advisory lines (a skipped refresh). nil uses os.Stderr.
+	Stderr io.Writer
 }
 
 func mergeBackStdout(opts MergeBackOptions) io.Writer {
@@ -70,6 +95,13 @@ func mergeBackStdout(opts MergeBackOptions) io.Writer {
 		return opts.Stdout
 	}
 	return os.Stdout
+}
+
+func mergeBackStderr(opts MergeBackOptions) io.Writer {
+	if opts.Stderr != nil {
+		return opts.Stderr
+	}
+	return os.Stderr
 }
 
 // MergeBackResult describes the outcome of a merge-back operation.
@@ -153,6 +185,19 @@ func MergeBack(opts MergeBackOptions) (*MergeBackResult, error) {
 	}
 	relation, included := relationFromCompare(compare.Relation)
 
+	// A replay of the source onto main flattens any merge the source carries.
+	// Callers whose users expect their branch topology preserved ask for the
+	// replay to be refused instead, naming the alternative.
+	if opts.RefuseMergeInRange && relation == "diverged" {
+		merges, err := countMerges(targetAbs, "HEAD.."+mergeRef)
+		if err != nil {
+			return nil, err
+		}
+		if merges > 0 {
+			return nil, fmt.Errorf("range contains %d merge commit(s); inspect it in the Rebase tool or terminal", merges)
+		}
+	}
+
 	// Dirty check: only required when --rm (Remove: true) because the worktree
 	// will be deleted. When Remove is false, the worktree stays — dirtiness is
 	// irrelevant. Diverged + dirty + !Remove uses tmp worktree for rebase.
@@ -167,18 +212,25 @@ func MergeBack(opts MergeBackOptions) (*MergeBackResult, error) {
 	// already included in local main (remove/noop does not mutate main) or when
 	// no remote can be resolved.
 	var syncCmds []PlannedCommand
+	var syncResult MainSyncResult
 	if !included {
-		syncCmds, err = prepareMainRemoteSync(targetAbs, opts.DryRun)
+		syncCmds, syncResult, err = prepareMainRemoteSync(targetAbs, opts)
 		if err != nil {
 			return nil, err
 		}
-		if !opts.DryRun && len(syncCmds) > 0 {
+		if !opts.DryRun && !syncResult.Skipped() && len(syncCmds) > 0 {
 			compare, err = git.CompareBranches(targetAbs, compareRef, "HEAD")
 			if err != nil {
 				return nil, err
 			}
 			relation, included = relationFromCompare(compare.Relation)
 		}
+	}
+	// A skipped refresh means main may be behind its upstream, which changes
+	// what the land should say: report it rather than landing silently on a
+	// possibly stale tip.
+	if syncResult.Warning != "" {
+		fmt.Fprintf(mergeBackStderr(opts), "warning: %s\n", syncResult.Warning)
 	}
 
 	result := &MergeBackResult{
@@ -692,6 +744,9 @@ func printDryRun(result *MergeBackResult, plan MergeBackPlan, w io.Writer) (*Mer
 func executePlan(plan MergeBackPlan) (int, error) {
 	resolved := 0
 	for _, cmd := range plan.Commands {
+		if cmd.Done {
+			continue // already ran while the plan was decided
+		}
 		count, err := runPlannedCommand(cmd, plan.Relation)
 		if err != nil {
 			return resolved, err
@@ -780,43 +835,23 @@ func prependCommands(plan MergeBackPlan, cmds []PlannedCommand) MergeBackPlan {
 	return plan
 }
 
-// prepareMainRemoteSync plans (and unless dryRun, runs) the fetch and the
-// optional replay of main onto its upstream. Returns nil cmds when no remote is
-// available. Callers skip this when the source is already included in local main.
-//
-// The fetch has always already run by the time the plan exists: it is what
-// planMainRemoteSync compares against, and it stays in the returned plan so the
-// printed plan names every command that ran. Only the remaining commands are
-// executed here.
-func prepareMainRemoteSync(mainRepo string, dryRun bool) ([]PlannedCommand, error) {
-	cmds, err := planMainRemoteSync(mainRepo)
-	if err != nil {
-		if errors.Is(err, errNoRemoteSync) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("main-sync: %w", err)
+// prepareMainRemoteSync is MainSync as MergeBack uses it: refresh main, and
+// hand back the commands to print. A dry-run learns the relation (and so the
+// plan) without applying the replay. Returns an empty plan when no remote can be
+// resolved; callers skip this when the source is already included in local main.
+func prepareMainRemoteSync(mainRepo string, opts MergeBackOptions) ([]PlannedCommand, MainSyncResult, error) {
+	policy := MainSyncPolicy{
+		FetchTimeout: opts.FetchTimeout,
+		FetchFailure: opts.FetchFailure,
+		Disabled:     opts.NoFetch,
 	}
-	if dryRun || len(cmds) == 0 {
-		return cmds, nil
+	if opts.DryRun {
+		result, err := planMainSync(mainRepo, policy)
+		return result.Commands, result, err
 	}
-	// A bare fetch leaves main's working tree alone, so only a replay needs a
-	// clean checkout to start from.
-	if syncRebuildsMain(cmds) {
-		if err := IsClean(mainRepo); err != nil {
-			return nil, fmt.Errorf("main-sync: %w", err)
-		}
-	}
-	for _, c := range cmds {
-		if len(c.Args) > 0 && c.Args[0] == "fetch" {
-			continue // already ran during planning
-		}
-		if _, err := runPlannedCommand(c, "main-sync"); err != nil {
-			return nil, fmt.Errorf("main-sync: %w", err)
-		}
-	}
-	return cmds, nil
+	result, err := MainSync(mainRepo, policy)
+	return result.Commands, result, err
 }
-
 func executeRemove(plan MergeBackPlan, sourcePath, mainRepo, branch string) error {
 	removeCmds := []PlannedCommand{
 		{Dir: mainRepo, Args: []string{"worktree", "remove", sourcePath}},
@@ -839,4 +874,29 @@ func revParseCommit(dir, ref string) (string, error) {
 		return "", fmt.Errorf("git rev-parse --verify %s: %w", ref, err)
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// countMerges counts merge commits in a rev-range.
+func countMerges(dir, rng string) (int, error) {
+	out, err := runGitOutput(dir, "rev-list", "--count", "--merges", rng)
+	if err != nil {
+		return 0, err
+	}
+	n, convErr := strconv.Atoi(strings.TrimSpace(out))
+	if convErr != nil {
+		return 0, fmt.Errorf("count merges in %s: %w", rng, convErr)
+	}
+	return n, nil
+}
+
+// runGitOutput runs git in dir and returns its stdout.
+func runGitOutput(dir string, args ...string) (string, error) {
+	fullArgs := append([]string{"-C", dir}, args...)
+	logGitVerbose(fullArgs)
+	cmd := exec.Command("git", fullArgs...)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git %v: %w", args, err)
+	}
+	return string(out), nil
 }
