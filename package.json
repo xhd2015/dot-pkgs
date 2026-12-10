@@ -1,7 +1,7 @@
 {
   "name": "@xhd2015/dot-pkgs-react-diagrams",
   "private": true,
-  "version": "0.0.22",
+  "version": "0.0.23",
   "type": "module",
   "sideEffects": [
     "**/*.css"
