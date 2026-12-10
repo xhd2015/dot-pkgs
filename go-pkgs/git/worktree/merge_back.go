@@ -726,6 +726,10 @@ func runPlannedCommand(cmd PlannedCommand, relation string) (int, error) {
 // rebase is aborted so the checkout is not left half-rewritten, and the caller
 // sees a "rebase conflict:" error. A rebase that stops without conflicts cannot
 // land either, so it is reported instead of being treated as success.
+//
+// Every failure path aborts a still-running rebase. A caller of a planned
+// command gets either the replay or its original commits — never a checkout
+// parked mid-replay that a later command would build on.
 func runPlannedRebase(cmd PlannedCommand, relation string) (int, error) {
 	logGitVerbose(append([]string{"-C", cmd.Dir}, cmd.Args...))
 	var output strings.Builder
@@ -735,18 +739,34 @@ func runPlannedRebase(cmd PlannedCommand, relation string) (int, error) {
 		Stdout: &output,
 		Stderr: &output,
 	})
-	if err != nil {
-		if (relation == "diverged" || relation == "main-sync") && len(outcome.Conflicts) > 0 {
-			abort := exec.Command("git", "-C", cmd.Dir, "rebase", "--abort")
-			abort.Run()
-			return 0, fmt.Errorf("rebase conflict: %w\n%s", err, strings.TrimSpace(output.String()))
+	if err != nil || outcome.Paused {
+		aborted := abortRebase(cmd.Dir)
+		var reason error
+		if err != nil {
+			reason = err
+		} else {
+			reason = fmt.Errorf("rebase stopped before finishing (no conflicts)")
 		}
-		return 0, fmt.Errorf("git %s: %w\n%s", strings.Join(cmd.Args, " "), err, strings.TrimSpace(output.String()))
-	}
-	if outcome.Paused {
-		return 0, fmt.Errorf("git %s: rebase stopped before finishing (no conflicts); finish it and retry", strings.Join(cmd.Args, " "))
+		if (relation == "diverged" || relation == "main-sync") && len(outcome.Conflicts) > 0 {
+			return 0, fmt.Errorf("rebase conflict (aborted, %s unchanged): %w\n%s", cmd.Dir, reason, strings.TrimSpace(output.String()))
+		}
+		if aborted {
+			return 0, fmt.Errorf("git %s: %w (aborted, %s unchanged)\n%s", strings.Join(cmd.Args, " "), reason, cmd.Dir, strings.TrimSpace(output.String()))
+		}
+		return 0, fmt.Errorf("git %s: %w\n%s", strings.Join(cmd.Args, " "), reason, strings.TrimSpace(output.String()))
 	}
 	return outcome.Resolved, nil
+}
+
+// abortRebase removes a rebase left in progress by a failed attempt, restoring
+// the checkout's commits and tree. Returns whether a rebase was actually
+// running, so the caller can say honestly whether the checkout was restored.
+func abortRebase(dir string) bool {
+	if !rebasehook.InProgress(dir) {
+		return false
+	}
+	abort := exec.Command("git", "-C", dir, "rebase", "--abort")
+	return abort.Run() == nil
 }
 
 func prependCommands(plan MergeBackPlan, cmds []PlannedCommand) MergeBackPlan {
@@ -760,11 +780,16 @@ func prependCommands(plan MergeBackPlan, cmds []PlannedCommand) MergeBackPlan {
 	return plan
 }
 
-// prepareMainRemoteSync plans (and unless dryRun, runs) fetch+rebase of main
-// onto its upstream. Returns nil cmds when no remote is available. Callers skip
-// this when the source is already included in local main.
+// prepareMainRemoteSync plans (and unless dryRun, runs) the fetch and the
+// optional replay of main onto its upstream. Returns nil cmds when no remote is
+// available. Callers skip this when the source is already included in local main.
+//
+// The fetch has always already run by the time the plan exists: it is what
+// planMainRemoteSync compares against, and it stays in the returned plan so the
+// printed plan names every command that ran. Only the remaining commands are
+// executed here.
 func prepareMainRemoteSync(mainRepo string, dryRun bool) ([]PlannedCommand, error) {
-	cmds, _, err := planMainRemoteSync(mainRepo)
+	cmds, err := planMainRemoteSync(mainRepo)
 	if err != nil {
 		if errors.Is(err, errNoRemoteSync) {
 			return nil, nil
@@ -774,10 +799,17 @@ func prepareMainRemoteSync(mainRepo string, dryRun bool) ([]PlannedCommand, erro
 	if dryRun || len(cmds) == 0 {
 		return cmds, nil
 	}
-	if err := IsClean(mainRepo); err != nil {
-		return nil, fmt.Errorf("main-sync: %w", err)
+	// A bare fetch leaves main's working tree alone, so only a replay needs a
+	// clean checkout to start from.
+	if syncRebuildsMain(cmds) {
+		if err := IsClean(mainRepo); err != nil {
+			return nil, fmt.Errorf("main-sync: %w", err)
+		}
 	}
 	for _, c := range cmds {
+		if len(c.Args) > 0 && c.Args[0] == "fetch" {
+			continue // already ran during planning
+		}
 		if _, err := runPlannedCommand(c, "main-sync"); err != nil {
 			return nil, fmt.Errorf("main-sync: %w", err)
 		}
