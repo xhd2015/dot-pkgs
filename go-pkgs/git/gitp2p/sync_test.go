@@ -38,7 +38,7 @@ func probeDir(t *testing.T, dir string, excludes []string) Facts {
 		t.Fatalf("snapshot %s: %v", dir, err)
 	}
 	f := Facts{Path: dir, Head: snap.Head, Tree: snap.Tree, Dirty: snap.Dirty}
-	if v, err := headTree(dir, "HEAD"); err == nil {
+	if v, err := SnapshotTree(dir, "HEAD", excludes); err == nil {
 		f.HeadTree = v
 	}
 	if out, err := gitOutput(dir, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync^{tree}"); err == nil {
@@ -365,4 +365,62 @@ func TestSyncExcludesHeavyPaths(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(remote, "artifacts/big.bin")); err == nil {
 		t.Fatal("excluded artifact was transferred to the remote")
 	}
+}
+
+// TestCleanCheckoutWithExcludedDirsIsNotDirty is the regression guard for the
+// bug that made a checkout containing artifacts/ look modified: the HEAD tree
+// used for the comparison must be filtered with the same excludes.
+func TestCleanCheckoutWithExcludedDirsIsNotDirty(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "artifacts/build.bin", "binary")
+	writeFile(t, dir, ".build/cache.bin", "cache")
+
+	snap, err := TakeSnapshot(dir, SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if snap.Dirty != 0 {
+		t.Fatalf("dirty = %d, want 0 (only excluded paths changed)", snap.Dirty)
+	}
+	headT, err := SnapshotTree(dir, "HEAD", nil)
+	if err != nil {
+		t.Fatalf("head tree: %v", err)
+	}
+	if snap.Tree != headT {
+		t.Fatalf("clean checkout looks modified: snapshot %s vs HEAD %s", snap.Tree, headT)
+	}
+}
+
+// TestSyncToleratesExcludedDirsOnRemote covers the same case through a sync: the
+// remote holds build outputs, which must neither block the sync nor be removed.
+func TestSyncToleratesExcludedDirsOnRemote(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, remote, "artifacts/build.bin", strings.Repeat("x", 2048))
+	writeFile(t, local, "mod.txt", "changed\n")
+
+	up := &dirUploader{dir: remote}
+	if _, err := Sync(context.Background(), syncOpts(local, remote, up)); err != nil {
+		t.Fatalf("sync refused a remote that only has excluded build output: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(remote, "artifacts/build.bin")); err != nil {
+		t.Fatal("the excluded build output was removed from the remote")
+	}
+	// Excluded paths stay visible to `git status` on both sides, so compare the
+	// tracked-file state only.
+	if got, want := withoutExcluded(statusPorcelain(t, remote)), withoutExcluded(statusPorcelain(t, local)); got != want {
+		t.Fatalf("remote status:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// withoutExcluded drops status lines for build outputs, which a sync never moves
+// and which therefore may legitimately differ between the two checkouts.
+func withoutExcluded(porcelain string) string {
+	var kept []string
+	for _, line := range strings.Split(porcelain, "\n") {
+		if strings.Contains(line, "artifacts/") || strings.Contains(line, ".build/") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
 }

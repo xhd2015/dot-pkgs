@@ -64,7 +64,9 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	res.HeadBefore = strings.TrimSpace(headBefore)
 
 	// --- safety gate: only overwrite what we are allowed to overwrite -------
-	headTreeVal, err := headTree(o.Dir, "HEAD")
+	// HEAD with the same excludes applied: comparing an unfiltered HEAD tree
+	// with a filtered snapshot would call every checkout "modified".
+	headTreeVal, err := SnapshotTree(o.Dir, "HEAD", excludesOrDefault(o.Excludes))
 	if err != nil {
 		return res, fmt.Errorf("apply: read HEAD tree: %w", err)
 	}

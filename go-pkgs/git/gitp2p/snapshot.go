@@ -68,26 +68,11 @@ func TakeSnapshot(dir string, o SnapshotOptions) (Snapshot, error) {
 	defer os.Remove(idxPath)
 	env := map[string]string{"GIT_INDEX_FILE": idxPath}
 
-	if _, err := gitOutputEnv(dir, env, "read-tree", "HEAD"); err != nil {
-		return s, fmt.Errorf("gitp2p: read-tree: %w", err)
-	}
-	if _, err := gitOutputEnv(dir, env, "add", "-A"); err != nil {
-		return s, fmt.Errorf("gitp2p: stage worktree: %w", err)
-	}
-	for _, p := range o.excludes() {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		// -f is required: the index differs from HEAD by now. --ignore-unmatch
-		// keeps a missing path from failing the whole snapshot.
-		_, _ = gitOutputEnv(dir, env, "rm", "-r", "-q", "-f", "--cached", "--ignore-unmatch", p)
-	}
-	tree, err := gitOutputEnv(dir, env, "write-tree")
+	tree, err := filteredTree(dir, env, "HEAD", o.excludes(), true)
 	if err != nil {
-		return s, fmt.Errorf("gitp2p: write-tree: %w", err)
+		return s, err
 	}
-	s.Tree = strings.TrimSpace(tree)
+	s.Tree = tree
 
 	paths, bytesTotal, err := snapshotChanges(dir, s.Head, s.Tree, o.MaxPaths)
 	if err != nil {
@@ -97,6 +82,47 @@ func TakeSnapshot(dir string, o SnapshotOptions) (Snapshot, error) {
 	s.Dirty = len(paths)
 	s.Bytes = bytesTotal
 	return s, nil
+}
+
+// SnapshotTree is the tree id of rev with the same excludes applied, so it can
+// be compared against TakeSnapshot(...).Tree: an unfiltered HEAD tree would
+// differ from a filtered snapshot whenever an excluded directory exists.
+func SnapshotTree(dir, rev string, excludes []string) (string, error) {
+	idx, err := os.CreateTemp("", "gitp2p-head-")
+	if err != nil {
+		return "", fmt.Errorf("gitp2p: temp index: %w", err)
+	}
+	idxPath := idx.Name()
+	_ = idx.Close()
+	defer os.Remove(idxPath)
+	return filteredTree(dir, map[string]string{"GIT_INDEX_FILE": idxPath}, rev, excludes, false)
+}
+
+// filteredTree stages rev (and optionally the working tree), drops the excluded
+// paths and returns the resulting tree id.
+func filteredTree(dir string, env map[string]string, rev string, excludes []string, withWorktree bool) (string, error) {
+	if _, err := gitOutputEnv(dir, env, "read-tree", rev); err != nil {
+		return "", fmt.Errorf("gitp2p: read-tree %s: %w", rev, err)
+	}
+	if withWorktree {
+		if _, err := gitOutputEnv(dir, env, "add", "-A"); err != nil {
+			return "", fmt.Errorf("gitp2p: stage worktree: %w", err)
+		}
+	}
+	for _, p := range excludes {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		// -f is required once the index differs from the commit. --ignore-unmatch
+		// keeps a missing path from failing the whole snapshot.
+		_, _ = gitOutputEnv(dir, env, "rm", "-r", "-q", "-f", "--cached", "--ignore-unmatch", p)
+	}
+	tree, err := gitOutputEnv(dir, env, "write-tree")
+	if err != nil {
+		return "", fmt.Errorf("gitp2p: write-tree: %w", err)
+	}
+	return strings.TrimSpace(tree), nil
 }
 
 // headTree is the tree id of a commit, used to tell "modified" from "untouched".

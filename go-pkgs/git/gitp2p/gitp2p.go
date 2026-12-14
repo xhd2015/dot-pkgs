@@ -122,28 +122,38 @@ func RemoteProbeScript(dir string) string {
 // RemoteSnapshotScript is the probe a sync needs: it also computes the working
 // tree snapshot and reports the last applied snapshot, using a throwaway index
 // so the remote checkout keeps its own index intact.
+//
+// head_tree is HEAD with the same excludes applied, which is what makes
+// "is this checkout modified?" a fair comparison (an unfiltered HEAD tree would
+// differ from a filtered snapshot whenever an excluded directory exists).
 func RemoteSnapshotScript(dir string, excludes []string) string {
 	q := shellQuote(dir)
-	idx := `$(mktemp)`
 	lines := []string{
 		"cd " + q + " || exit 30",
 		"echo head=$(" + gitRemote(dir, "rev-parse", "HEAD") + ") || exit 31",
-		"echo head_tree=$(" + gitRemote(dir, "rev-parse", "HEAD^{tree}") + ")",
 		"echo branch=$(" + gitRemote(dir, "rev-parse", "--abbrev-ref", "HEAD") + " 2>/dev/null)",
 		"echo last_sync_tree=$(" + gitRemote(dir, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync^{tree}") + " 2>/dev/null)",
 		"echo porcelain_begin",
 		gitRemote(dir, "status", "--porcelain"),
 		"echo porcelain_end",
-		"__idx=" + idx,
+		"__idx=$(mktemp)",
 		"trap 'rm -f \"$__idx\"' EXIT",
 		"export GIT_INDEX_FILE=$__idx",
 		gitRemote(dir, "read-tree", "HEAD") + " || exit 32",
-		gitRemote(dir, "add", "-A") + " || exit 33",
 	}
-	for _, p := range normalizeExcludes(excludes) {
-		lines = append(lines, gitRemote(dir, "rm", "-r", "-q", "-f", "--cached", "--ignore-unmatch", p)+" >/dev/null 2>&1")
+	for _, e := range normalizeExcludes(excludes) {
+		lines = append(lines, "git rm -r -q -f --cached --ignore-unmatch "+shellQuote(e)+" >/dev/null 2>&1")
 	}
-	lines = append(lines, "echo tree=$("+gitRemote(dir, "write-tree")+")")
+	lines = append(lines,
+		"__ht=$("+gitRemote(dir, "write-tree")+") || exit 33",
+		"echo head_tree=$__ht",
+		gitRemote(dir, "add", "-A")+" || exit 34",
+		"__t=$("+gitRemote(dir, "write-tree")+") || exit 35",
+		"echo tree=$__t",
+		// paths counts what a sync would actually transfer, so excluded build
+		// output does not inflate the reported dirtiness.
+		"echo paths=$("+gitRemote(dir, "diff-tree", "-r", "--no-renames", "--name-only", "$__ht", "$__t")+" | wc -l)",
+	)
 	return strings.Join(lines, "\n")
 }
 
@@ -173,6 +183,7 @@ func normalizeExcludes(excludes []string) []string {
 func ParseRemoteFacts(path, out string) (Facts, error) {
 	f := Facts{Path: path}
 	inPorcelain := false
+	snapshotPaths := -1
 	var porcelain []string
 	for _, raw := range strings.Split(out, "\n") {
 		line := strings.TrimRight(raw, "\r")
@@ -191,6 +202,10 @@ func ParseRemoteFacts(path, out string) (Facts, error) {
 			f.LastSyncTree = strings.TrimSpace(strings.TrimPrefix(line, "last_sync_tree="))
 		case strings.HasPrefix(line, "tree="):
 			f.Tree = strings.TrimSpace(strings.TrimPrefix(line, "tree="))
+		case strings.HasPrefix(line, "paths="):
+			if n, convErr := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "paths="))); convErr == nil {
+				snapshotPaths = n
+			}
 		case strings.HasPrefix(line, "branch="):
 			f.Branch = strings.TrimSpace(strings.TrimPrefix(line, "branch="))
 		}
@@ -199,6 +214,11 @@ func ParseRemoteFacts(path, out string) (Facts, error) {
 		return f, fmt.Errorf("remote probe returned no HEAD (is %s a git worktree?)", path)
 	}
 	f.Dirty = dirtyCount(strings.Join(porcelain, "\n"))
+	if snapshotPaths >= 0 {
+		// The snapshot knows which paths are actually in play; porcelain also
+		// lists excluded build output, which a sync never touches.
+		f.Dirty = snapshotPaths
+	}
 	return f, nil
 }
 
