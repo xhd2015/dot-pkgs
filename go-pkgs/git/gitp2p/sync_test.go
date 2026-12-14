@@ -1,0 +1,368 @@
+package gitp2p
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// writeFile creates or overwrites a file under dir.
+func writeFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	full := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func statusPorcelain(t *testing.T, dir string) string {
+	t.Helper()
+	out, err := gitOutput(dir, "status", "--porcelain")
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	return strings.TrimSpace(out)
+}
+
+// probeDir is the in-process stand-in for the remote probe: it reports exactly
+// what RemoteSnapshotScript reports on the remote host.
+func probeDir(t *testing.T, dir string, excludes []string) Facts {
+	t.Helper()
+	snap, err := TakeSnapshot(dir, SnapshotOptions{Excludes: excludes})
+	if err != nil {
+		t.Fatalf("snapshot %s: %v", dir, err)
+	}
+	f := Facts{Path: dir, Head: snap.Head, Tree: snap.Tree, Dirty: snap.Dirty}
+	if v, err := headTree(dir, "HEAD"); err == nil {
+		f.HeadTree = v
+	}
+	if out, err := gitOutput(dir, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync^{tree}"); err == nil {
+		f.LastSyncTree = strings.TrimSpace(out)
+	}
+	if out, err := gitOutput(dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		f.Branch = strings.TrimSpace(out)
+	}
+	return f
+}
+
+type fakeProber struct{ dir string }
+
+func (p fakeProber) Probe(ctx context.Context, remotePath string, excludes []string) (Facts, error) {
+	return probeDir(&testing.T{}, p.dir, excludes), nil
+}
+
+// localFetcher fetches from a checkout on the same machine; the real transport
+// is the authenticated git bridge, which behaves the same way.
+type localFetcher struct{ dir string }
+
+func (f localFetcher) Fetch(ctx context.Context, remotePath, sha, dstDir string) error {
+	_, err := gitOutput(dstDir, "fetch", "--quiet", f.dir, sha)
+	return err
+}
+
+// dirUploader applies the bundle to a checkout on the same machine through the
+// same ApplyBundle the server uses.
+type dirUploader struct {
+	dir   string
+	calls int
+	last  SyncRequest
+}
+
+func (u *dirUploader) UploadSync(ctx context.Context, req SyncRequest, bundle []byte) (SyncResponse, error) {
+	u.calls++
+	u.last = req
+	f, err := os.CreateTemp("", "gitp2p-test-*.bundle")
+	if err != nil {
+		return SyncResponse{}, err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if _, err := f.Write(bundle); err != nil {
+		f.Close()
+		return SyncResponse{}, err
+	}
+	if err := f.Close(); err != nil {
+		return SyncResponse{}, err
+	}
+	res, err := ApplyBundle(ApplyOptions{
+		Dir:        u.dir,
+		BundlePath: name,
+		Target:     req.Target,
+		Snapshot:   req.Snapshot,
+		Excludes:   req.Excludes,
+	})
+	if err != nil {
+		return SyncResponse{}, err
+	}
+	return SyncResponse{
+		Action: res.Action, HeadBefore: res.HeadBefore, HeadAfter: res.HeadAfter,
+		TreeAfter: res.TreeAfter, Paths: res.Paths, Ms: res.Ms,
+	}, nil
+}
+
+// pair creates a local checkout and a clone standing in for the remote.
+func pair(t *testing.T) (local, remote string) {
+	t.Helper()
+	local = initRepo(t)
+	writeFile(t, local, "keep.txt", "keep\n")
+	writeFile(t, local, "mod.txt", "one\n")
+	writeFile(t, local, "gone.txt", "bye\n")
+	gitT(t, local, "add", "-A")
+	gitT(t, local, "commit", "-q", "-m", "files")
+
+	remote = filepath.Join(t.TempDir(), "remote")
+	gitT(t, local, "clone", "-q", local, remote)
+	gitT(t, remote, "config", "user.email", "t@example.com")
+	gitT(t, remote, "config", "user.name", "t")
+	gitT(t, remote, "config", "core.hooksPath", filepath.Join(t.TempDir()))
+	return local, remote
+}
+
+func syncOpts(local, remote string, up *dirUploader) SyncOptions {
+	return SyncOptions{
+		Local:    local,
+		Remote:   remote,
+		Prober:   fakeProber{dir: remote},
+		Fetcher:  localFetcher{dir: remote},
+		Uploader: up,
+	}
+}
+
+func TestSyncNoopWhenContentMatches(t *testing.T) {
+	local, remote := pair(t)
+	// The same edit on both sides: histories match, contents match, both dirty.
+	writeFile(t, local, "mod.txt", "two\n")
+	writeFile(t, remote, "mod.txt", "two\n")
+
+	up := &dirUploader{dir: remote}
+	res, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if !res.Noop || res.Action != "noop" {
+		t.Fatalf("action = %q noop = %v, want noop", res.Action, res.Noop)
+	}
+	if up.calls != 0 {
+		t.Fatalf("uploader called %d times, want 0", up.calls)
+	}
+	if res.Local.Dirty == 0 {
+		t.Fatal("expected the fixture to be dirty on both sides")
+	}
+}
+
+func TestSyncTransfersFilesAndKeepsStatusParity(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "mod.txt", "changed\n")
+	writeFile(t, local, "new.txt", "brand new\n")
+	os.Remove(filepath.Join(local, "gone.txt"))
+
+	up := &dirUploader{dir: remote}
+	res, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if res.Action != "files" {
+		t.Fatalf("action = %q, want files", res.Action)
+	}
+	if got, want := statusPorcelain(t, remote), statusPorcelain(t, local); got != want {
+		t.Fatalf("remote status:\n%s\nwant:\n%s", got, want)
+	}
+	if got, want := probeDir(t, remote, nil).Tree, probeDir(t, local, nil).Tree; got != want {
+		t.Fatalf("tree mismatch: remote %s local %s", got, want)
+	}
+}
+
+func TestSyncFastForwardsCommits(t *testing.T) {
+	local, remote := pair(t)
+	commit(t, local, "second")
+	commit(t, local, "third")
+	writeFile(t, local, "mod.txt", "after commits\n")
+
+	up := &dirUploader{dir: remote}
+	res, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if res.State != StateAhead || res.Action != "ff+files" {
+		t.Fatalf("state/action = %s/%s, want ahead/ff+files", res.State, res.Action)
+	}
+	if got, want := strings.TrimSpace(gitT(t, remote, "rev-parse", "HEAD")), strings.TrimSpace(gitT(t, local, "rev-parse", "HEAD")); got != want {
+		t.Fatalf("remote HEAD %s want %s", got, want)
+	}
+	if got, want := statusPorcelain(t, remote), statusPorcelain(t, local); got != want {
+		t.Fatalf("remote status:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestSyncPointerOnlyWhenTreesMatch(t *testing.T) {
+	local, remote := pair(t)
+	commit(t, local, "second") // local ahead, both working trees clean
+
+	up := &dirUploader{dir: remote}
+	res, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if res.Action != "ff" {
+		t.Fatalf("action = %q, want ff", res.Action)
+	}
+	if got := statusPorcelain(t, remote); got != "" {
+		t.Fatalf("remote is dirty after a pointer-only sync: %s", got)
+	}
+}
+
+func TestSyncRefusesRemoteEdits(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "mod.txt", "local edit\n")
+	writeFile(t, remote, "mod.txt", "a completely different remote edit\n")
+
+	before := statusPorcelain(t, remote)
+	up := &dirUploader{dir: remote}
+	_, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err == nil {
+		t.Fatal("expected a conflict")
+	}
+	if _, ok := err.(*ConflictError); !ok {
+		t.Fatalf("error = %T %v, want *ConflictError", err, err)
+	}
+	if up.calls != 0 {
+		t.Fatal("uploader must not be called on a conflict")
+	}
+	if got := statusPorcelain(t, remote); got != before {
+		t.Fatalf("remote changed despite the conflict:\nbefore:\n%s\nafter:\n%s", before, got)
+	}
+}
+
+func TestSyncRefusesRemoteAhead(t *testing.T) {
+	local, remote := pair(t)
+	commit(t, remote, "remote only")
+
+	up := &dirUploader{dir: remote}
+	_, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err == nil {
+		t.Fatal("expected a conflict when the remote is ahead")
+	}
+	ce, ok := err.(*ConflictError)
+	if !ok {
+		t.Fatalf("error = %T %v, want *ConflictError", err, err)
+	}
+	if !strings.Contains(ce.Reason, "commit") {
+		t.Fatalf("reason = %q", ce.Reason)
+	}
+}
+
+func TestSyncRepeatIsNoop(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "mod.txt", "changed\n")
+
+	up := &dirUploader{dir: remote}
+	if _, err := Sync(context.Background(), syncOpts(local, remote, up)); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	if up.calls != 1 {
+		t.Fatalf("uploader calls = %d, want 1", up.calls)
+	}
+	// The remote is dirty now, but it is dirty *with our own content*: the
+	// last-sync marker must turn the second run into a no-op.
+	res, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err != nil {
+		t.Fatalf("second sync: %v", err)
+	}
+	if !res.Noop {
+		t.Fatalf("second run action = %q, want noop", res.Action)
+	}
+	if up.calls != 1 {
+		t.Fatalf("uploader calls = %d after the no-op, want 1", up.calls)
+	}
+}
+
+func TestSyncRefusesEditsMadeAfterOurOwnSync(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "mod.txt", "pushed\n")
+	up := &dirUploader{dir: remote}
+	if _, err := Sync(context.Background(), syncOpts(local, remote, up)); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	// Someone edits the remote by hand: the marker no longer matches.
+	writeFile(t, remote, "mod.txt", "hand edited on the pod\n")
+	writeFile(t, local, "mod.txt", "pushed twice\n")
+
+	_, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err == nil {
+		t.Fatal("expected a conflict after a manual remote edit")
+	}
+	if _, ok := err.(*ConflictError); !ok {
+		t.Fatalf("error = %T %v, want *ConflictError", err, err)
+	}
+}
+
+func TestSyncLeavesLocalRepoUntouched(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "mod.txt", "changed\n")
+	writeFile(t, local, "new.txt", "new\n")
+
+	beforeStatus := statusPorcelain(t, local)
+	beforeRefs := gitT(t, local, "for-each-ref")
+	beforeIndex := gitT(t, local, "diff", "--cached", "--name-only")
+
+	up := &dirUploader{dir: remote}
+	if _, err := Sync(context.Background(), syncOpts(local, remote, up)); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	if got := statusPorcelain(t, local); got != beforeStatus {
+		t.Fatalf("local status changed:\nbefore:\n%s\nafter:\n%s", beforeStatus, got)
+	}
+	if got := gitT(t, local, "for-each-ref"); got != beforeRefs {
+		t.Fatalf("local refs changed:\nbefore:\n%s\nafter:\n%s", beforeRefs, got)
+	}
+	if got := gitT(t, local, "diff", "--cached", "--name-only"); got != beforeIndex {
+		t.Fatalf("local index changed (staged: %q, was %q)", got, beforeIndex)
+	}
+}
+
+func TestSyncDryRunSendsNothing(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "mod.txt", "changed\n")
+	before := statusPorcelain(t, remote)
+
+	up := &dirUploader{dir: remote}
+	opts := syncOpts(local, remote, up)
+	opts.DryRun = true
+	res, err := Sync(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if up.calls != 0 {
+		t.Fatal("dry-run must not upload")
+	}
+	if res.Bytes <= 0 {
+		t.Fatalf("dry-run should report the payload size, got %d", res.Bytes)
+	}
+	if got := statusPorcelain(t, remote); got != before {
+		t.Fatalf("remote changed during dry-run: %q", got)
+	}
+}
+
+func TestSyncExcludesHeavyPaths(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "artifacts/big.bin", strings.Repeat("x", 4<<20))
+	writeFile(t, local, "mod.txt", "small change\n")
+
+	up := &dirUploader{dir: remote}
+	res, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if res.Bytes > 1<<20 {
+		t.Fatalf("payload %d bytes, expected the excluded 4 MiB artifact to stay out", res.Bytes)
+	}
+	if _, err := os.Stat(filepath.Join(remote, "artifacts/big.bin")); err == nil {
+		t.Fatal("excluded artifact was transferred to the remote")
+	}
+}

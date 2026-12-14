@@ -33,11 +33,24 @@ const (
 )
 
 // Facts is what one side reports about its checkout.
+//
+// Tree is the working-tree snapshot (see Snapshot): it is present only when the
+// caller asked for it, because computing it costs a full `add -A`.
 type Facts struct {
 	Path   string `json:"path"`
 	Head   string `json:"head"`
 	Branch string `json:"branch"`
 	Dirty  int    `json:"dirty"`
+
+	// HeadTree is HEAD's tree id: comparing it with Tree tells whether the
+	// checkout has local edits.
+	HeadTree string `json:"head_tree,omitempty"`
+	// Tree is the working-tree snapshot tree id (empty when not requested).
+	Tree string `json:"tree,omitempty"`
+	// LastSyncTree is the tree of the last snapshot this tool applied here
+	// (refs/gitp2p/last-sync), which is how a repeated sync recognises its own
+	// leftovers as safe to overwrite.
+	LastSyncTree string `json:"last_sync_tree,omitempty"`
 }
 
 // Runner executes a shell script on the remote machine and returns its stdout.
@@ -91,20 +104,72 @@ func ProbeLocal(dir string) (Facts, error) {
 }
 
 // RemoteProbeScript is the shell snippet a Runner must execute on the remote
-// host. It prints key=value lines and never touches the network.
+// host for a cheap probe. It prints key=value lines and never touches the
+// network.
 func RemoteProbeScript(dir string) string {
 	q := shellQuote(dir)
 	return strings.Join([]string{
 		"cd " + q + " || exit 30",
-		"echo head=$(git rev-parse HEAD) || exit 31",
-		"echo branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)",
+		"echo head=$(" + gitRemote(dir, "rev-parse", "HEAD") + ") || exit 31",
+		"echo head_tree=$(" + gitRemote(dir, "rev-parse", "HEAD^{tree}") + ")",
+		"echo branch=$(" + gitRemote(dir, "rev-parse", "--abbrev-ref", "HEAD") + " 2>/dev/null)",
 		"echo porcelain_begin",
-		"git status --porcelain",
+		gitRemote(dir, "status", "--porcelain"),
 		"echo porcelain_end",
 	}, "\n")
 }
 
-// ParseRemoteFacts reads the output of RemoteProbeScript.
+// RemoteSnapshotScript is the probe a sync needs: it also computes the working
+// tree snapshot and reports the last applied snapshot, using a throwaway index
+// so the remote checkout keeps its own index intact.
+func RemoteSnapshotScript(dir string, excludes []string) string {
+	q := shellQuote(dir)
+	idx := `$(mktemp)`
+	lines := []string{
+		"cd " + q + " || exit 30",
+		"echo head=$(" + gitRemote(dir, "rev-parse", "HEAD") + ") || exit 31",
+		"echo head_tree=$(" + gitRemote(dir, "rev-parse", "HEAD^{tree}") + ")",
+		"echo branch=$(" + gitRemote(dir, "rev-parse", "--abbrev-ref", "HEAD") + " 2>/dev/null)",
+		"echo last_sync_tree=$(" + gitRemote(dir, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync^{tree}") + " 2>/dev/null)",
+		"echo porcelain_begin",
+		gitRemote(dir, "status", "--porcelain"),
+		"echo porcelain_end",
+		"__idx=" + idx,
+		"trap 'rm -f \"$__idx\"' EXIT",
+		"export GIT_INDEX_FILE=$__idx",
+		gitRemote(dir, "read-tree", "HEAD") + " || exit 32",
+		gitRemote(dir, "add", "-A") + " || exit 33",
+	}
+	for _, p := range normalizeExcludes(excludes) {
+		lines = append(lines, gitRemote(dir, "rm", "-r", "-q", "-f", "--cached", "--ignore-unmatch", p)+" >/dev/null 2>&1")
+	}
+	lines = append(lines, "echo tree=$("+gitRemote(dir, "write-tree")+")")
+	return strings.Join(lines, "\n")
+}
+
+// gitRemote builds one git command that works on a checkout owned by another
+// user (safe.directory must list the exact path handed to git).
+func gitRemote(dir string, args ...string) string {
+	parts := []string{"git", "-c", shellQuote("safe.directory=" + dir),
+		"-c", shellQuote("safe.directory=" + dir + "/.git"), "-C", shellQuote(dir)}
+	parts = append(parts, args...)
+	return strings.Join(parts, " ")
+}
+
+func normalizeExcludes(excludes []string) []string {
+	var out []string
+	for _, p := range excludes {
+		p = strings.TrimSpace(p)
+		if p == "" || strings.ContainsAny(p, "'\"\\ \t") {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// ParseRemoteFacts reads the output of RemoteProbeScript or
+// RemoteSnapshotScript.
 func ParseRemoteFacts(path, out string) (Facts, error) {
 	f := Facts{Path: path}
 	inPorcelain := false
@@ -120,6 +185,12 @@ func ParseRemoteFacts(path, out string) (Facts, error) {
 			porcelain = append(porcelain, line)
 		case strings.HasPrefix(line, "head="):
 			f.Head = strings.TrimSpace(strings.TrimPrefix(line, "head="))
+		case strings.HasPrefix(line, "head_tree="):
+			f.HeadTree = strings.TrimSpace(strings.TrimPrefix(line, "head_tree="))
+		case strings.HasPrefix(line, "last_sync_tree="):
+			f.LastSyncTree = strings.TrimSpace(strings.TrimPrefix(line, "last_sync_tree="))
+		case strings.HasPrefix(line, "tree="):
+			f.Tree = strings.TrimSpace(strings.TrimPrefix(line, "tree="))
 		case strings.HasPrefix(line, "branch="):
 			f.Branch = strings.TrimSpace(strings.TrimPrefix(line, "branch="))
 		}
@@ -244,8 +315,20 @@ func dirtyCount(porcelain string) int {
 }
 
 func gitOutput(dir string, args ...string) (string, error) {
+	return gitOutputEnv(dir, nil, args...)
+}
+
+// gitOutputEnv runs git with extra environment (the snapshot uses a throwaway
+// GIT_INDEX_FILE so the checkout's own index is never touched).
+func gitOutputEnv(dir string, env map[string]string, args ...string) (string, error) {
 	full := append([]string{"-C", dir}, args...)
 	cmd := exec.Command("git", full...)
+	if len(env) > 0 {
+		cmd.Env = os.Environ()
+		for k, v := range env {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {

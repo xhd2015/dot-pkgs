@@ -2,6 +2,7 @@ package gitp2p
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,8 @@ type HTTPOptions struct {
 	Repos []string
 	// GitBin defaults to "git".
 	GitBin string
+	// MaxBundleBytes caps an uploaded sync bundle (0 means 64 MiB).
+	MaxBundleBytes int64
 	// Warnf receives non-fatal diagnostics; nil writes to stderr.
 	Warnf func(format string, args ...any)
 }
@@ -33,11 +36,15 @@ type HTTPOptions struct {
 //
 //	GET  PREFIX/ENC/info/refs?service=git-upload-pack
 //	POST PREFIX/ENC/git-upload-pack
+//	POST PREFIX/ENC/sync            (body: a git bundle)
 //
 // A client therefore uses `git fetch HOSTPREFIX/ENC SHA`.
 func NewHTTPHandler(opts HTTPOptions) http.Handler {
 	if opts.GitBin == "" {
 		opts.GitBin = "git"
+	}
+	if opts.MaxBundleBytes <= 0 {
+		opts.MaxBundleBytes = 64 << 20
 	}
 	if opts.Warnf == nil {
 		opts.Warnf = func(format string, args ...any) {
@@ -50,25 +57,32 @@ func NewHTTPHandler(opts HTTPOptions) http.Handler {
 type handler struct{ opts HTTPOptions }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	encoded, isInfoRefs, ok := splitEndpoint(r.URL.Path)
+	encoded, kind, ok := splitEndpoint(r.URL.Path)
 	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	gitDir, err := h.resolveRepo(encoded)
-	if err != nil {
-		code := http.StatusBadRequest
-		switch err {
-		case errOutsideRoots:
-			code = http.StatusForbidden
-		case errNotARepo:
-			code = http.StatusNotFound
+
+	// A sync updates the checkout itself, so it needs the working tree, while
+	// the git protocol endpoints need the git directory.
+	if kind == endpointSync {
+		dir, err := h.resolveWorktree(encoded)
+		if err != nil {
+			writeResolveError(w, err)
+			return
 		}
-		http.Error(w, err.Error(), code)
+		h.serveSync(w, r, dir)
 		return
 	}
 
-	if isInfoRefs {
+	gitDir, err := h.resolveRepo(encoded)
+	if err != nil {
+		writeResolveError(w, err)
+		return
+	}
+
+	switch kind {
+	case endpointInfoRefs:
 		if svc := r.URL.Query().Get("service"); svc != "git-upload-pack" {
 			http.Error(w, "unsupported service", http.StatusBadRequest)
 			return
@@ -86,29 +100,123 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.run(w, gitDir, false, r.Body)
 }
 
+// serveSync accepts a git bundle in the request body and applies it to the
+// checkout. The query carries where to land: target (commit), snapshot (the
+// client's working-tree commit) and the excludes both sides must agree on.
+func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, dir string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	q := r.URL.Query()
+	opts := ApplyOptions{
+		Dir:            dir,
+		Target:         strings.TrimSpace(q.Get("target")),
+		Snapshot:       strings.TrimSpace(q.Get("snapshot")),
+		Excludes:       q["exclude"],
+		MaxBundleBytes: h.opts.MaxBundleBytes,
+	}
+	if opts.Target == "" || opts.Snapshot == "" {
+		http.Error(w, "target and snapshot are required", http.StatusBadRequest)
+		return
+	}
+
+	tmp, err := os.CreateTemp("", "gitp2p-sync-*.bundle")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	bundlePath := tmp.Name()
+	defer os.Remove(bundlePath)
+
+	// One byte past the limit is enough to know the body is too large.
+	n, err := io.Copy(tmp, io.LimitReader(r.Body, h.opts.MaxBundleBytes+1))
+	closeErr := tmp.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if n > h.opts.MaxBundleBytes {
+		http.Error(w, fmt.Sprintf("bundle exceeds %d bytes", h.opts.MaxBundleBytes), http.StatusRequestEntityTooLarge)
+		return
+	}
+	opts.BundlePath = bundlePath
+
+	res, err := ApplyBundle(opts)
+	if err != nil {
+		code := http.StatusInternalServerError
+		if _, isConflict := err.(*ConflictError); isConflict {
+			code = http.StatusConflict
+		}
+		http.Error(w, err.Error(), code)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(res); err != nil {
+		h.opts.Warnf("gitp2p: write sync response: %v", err)
+	}
+}
+
+func writeResolveError(w http.ResponseWriter, err error) {
+	code := http.StatusBadRequest
+	switch err {
+	case errOutsideRoots:
+		code = http.StatusForbidden
+	case errNotARepo:
+		code = http.StatusNotFound
+	}
+	http.Error(w, err.Error(), code)
+}
+
+// resolveWorktree validates the encoded path and returns the checkout itself
+// (a sync must update the working tree, not a git directory).
+func (h *handler) resolveWorktree(encoded string) (string, error) {
+	p, err := h.decodePath(encoded)
+	if err != nil {
+		return "", err
+	}
+	if _, statErr := os.Stat(filepath.Join(p, ".git")); statErr != nil {
+		return "", errNotARepo
+	}
+	return p, nil
+}
+
 // EncodeRepo is the path segment that identifies a repository on the wire.
 func EncodeRepo(repoPath string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(repoPath))
 }
 
-// splitEndpoint returns the repository segment and whether this is the
-// discovery request. git asks for "/info/refs" first and posts to
-// "/git-upload-pack", so both spellings are accepted; only the segment right
-// before the endpoint is decoded, which keeps the handler independent of the
-// mount prefix.
-func splitEndpoint(path string) (encoded string, isInfoRefs bool, ok bool) {
+// endpointKind is which protocol step the request belongs to.
+type endpointKind int
+
+const (
+	endpointUploadPack endpointKind = iota
+	endpointInfoRefs
+	endpointSync
+)
+
+// splitEndpoint returns the repository segment and which step was requested.
+// git asks for "/info/refs" first and posts to "/git-upload-pack", so both
+// spellings are accepted; only the segment right before the endpoint is
+// decoded, which keeps the handler independent of the mount prefix.
+func splitEndpoint(path string) (encoded string, kind endpointKind, ok bool) {
 	segs := strings.Split(strings.Trim(path, "/"), "/")
 	if len(segs) < 2 {
-		return "", false, false
+		return "", 0, false
 	}
 	if len(segs) >= 3 && segs[len(segs)-2] == "info" && segs[len(segs)-1] == "refs" {
-		return segs[len(segs)-3], true, true
+		return segs[len(segs)-3], endpointInfoRefs, true
 	}
 	switch segs[len(segs)-1] {
 	case "git-upload-pack", "upload-pack":
-		return segs[len(segs)-2], false, true
+		return segs[len(segs)-2], endpointUploadPack, true
+	case "sync":
+		return segs[len(segs)-2], endpointSync, true
 	default:
-		return "", false, false
+		return "", 0, false
 	}
 }
 
@@ -119,6 +227,31 @@ var (
 
 // resolveRepo validates the encoded path and returns the git directory.
 func (h *handler) resolveRepo(encoded string) (string, error) {
+	p, err := h.decodePath(encoded)
+	if err != nil {
+		return "", err
+	}
+	// upload-pack must be pointed at the git directory, which is either a
+	// ".git" directory, a ".git" file (linked worktree: "gitdir: PATH"), or the
+	// repository itself when it is bare.
+	dotGit := filepath.Join(p, ".git")
+	if fi, statErr := os.Stat(dotGit); statErr == nil {
+		if fi.IsDir() {
+			return dotGit, nil
+		}
+		if gitDir, readErr := readGitFile(dotGit, p); readErr == nil {
+			return gitDir, nil
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(p, "HEAD")); statErr == nil {
+		return p, nil
+	}
+	return "", errNotARepo
+}
+
+// decodePath turns the path segment back into a validated absolute path inside
+// one of the allowed roots.
+func (h *handler) decodePath(encoded string) (string, error) {
 	if encoded == "" {
 		return "", fmt.Errorf("missing repository in path")
 	}
@@ -137,22 +270,7 @@ func (h *handler) resolveRepo(encoded string) (string, error) {
 	if !h.allowed(p) {
 		return "", errOutsideRoots
 	}
-	// upload-pack must be pointed at the git directory, which is either a
-	// ".git" directory, a ".git" file (linked worktree: "gitdir: PATH"), or the
-	// repository itself when it is bare.
-	dotGit := filepath.Join(p, ".git")
-	if fi, statErr := os.Stat(dotGit); statErr == nil {
-		if fi.IsDir() {
-			return dotGit, nil
-		}
-		if gitDir, readErr := readGitFile(dotGit, p); readErr == nil {
-			return gitDir, nil
-		}
-	}
-	if _, statErr := os.Stat(filepath.Join(p, "HEAD")); statErr == nil {
-		return p, nil
-	}
-	return "", errNotARepo
+	return p, nil
 }
 
 // readGitFile resolves a ".git" file (how a linked worktree points at its git
