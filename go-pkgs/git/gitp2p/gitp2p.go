@@ -123,44 +123,41 @@ func RemoteProbeScript(dir string) string {
 // tree snapshot and reports the last applied snapshot, using a throwaway index
 // so the remote checkout keeps its own index intact.
 //
-// head_tree is HEAD with the same excludes applied, which is what makes
-// "is this checkout modified?" a fair comparison (an unfiltered HEAD tree would
-// differ from a filtered snapshot whenever an excluded directory exists).
+// Only *untracked* paths under the excluded directories are left out, so a
+// committed file inside artifacts/ still travels with the snapshot; head_tree is
+// therefore a plain tree lookup and stays directly comparable with tree.
 func RemoteSnapshotScript(dir string, excludes []string) string {
 	q := shellQuote(dir)
+	patterns := normalizeExcludes(excludes)
 	lines := []string{
 		"cd " + q + " || exit 30",
 		"echo head=$(" + gitRemote(dir, "rev-parse", "HEAD") + ") || exit 31",
+		"echo head_tree=$(" + gitRemote(dir, "rev-parse", "HEAD^{tree}") + ")",
 		"echo branch=$(" + gitRemote(dir, "rev-parse", "--abbrev-ref", "HEAD") + " 2>/dev/null)",
 		"echo last_sync_tree=$(" + gitRemote(dir, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync^{tree}") + " 2>/dev/null)",
 		"echo porcelain_begin",
 		gitRemote(dir, "status", "--porcelain"),
 		"echo porcelain_end",
-		"__idx=$(mktemp)",
-		"trap 'rm -f \"$__idx\"' EXIT",
-		"export GIT_INDEX_FILE=$__idx",
-		gitRemote(dir, "read-tree", "HEAD") + " || exit 32",
 	}
-	for _, e := range normalizeExcludes(excludes) {
-		lines = append(lines, "git rm -r -q -f --cached --ignore-unmatch "+shellQuote(e)+" >/dev/null 2>&1")
+	// The untracked list has to be collected while the real index is still in
+	// place: after read-tree/add -A every path is tracked.
+	lines = append(lines, "__exf=$(mktemp)", "__idx=$(mktemp)", "trap 'rm -f \"$__exf\" \"$__idx\"' EXIT")
+	if len(patterns) > 0 {
+		args := append([]string{"ls-files", "-z", "--others", "--exclude-standard", "--"}, patterns...)
+		lines = append(lines, gitRemote(dir, args...)+" > \"$__exf\" || exit 32")
 	}
 	lines = append(lines,
-		"__ht=$("+gitRemote(dir, "write-tree")+") || exit 33",
-		"echo head_tree=$__ht",
+		"export GIT_INDEX_FILE=$__idx",
+		gitRemote(dir, "read-tree", "HEAD")+" || exit 33",
 		gitRemote(dir, "add", "-A")+" || exit 34",
 	)
-	// add -A stages the excluded paths again, so the exclusion has to be applied
-	// a second time before the worktree tree is written; otherwise every
-	// checkout with build output reports those paths as changes.
-	for _, e := range normalizeExcludes(excludes) {
-		lines = append(lines, "git rm -r -q -f --cached --ignore-unmatch "+shellQuote(e)+" >/dev/null 2>&1")
+	if len(patterns) > 0 {
+		lines = append(lines, gitRemote(dir, "update-index", "-z", "--force-remove", "--stdin")+" < \"$__exf\" || exit 35")
 	}
 	lines = append(lines,
-		"__t=$("+gitRemote(dir, "write-tree")+") || exit 35",
+		"__t=$("+gitRemote(dir, "write-tree")+") || exit 36",
 		"echo tree=$__t",
-		// paths counts what a sync would actually transfer, so excluded build
-		// output does not inflate the reported dirtiness.
-		"echo paths=$("+gitRemote(dir, "diff-tree", "-r", "--no-renames", "--name-only", "$__ht", "$__t")+" | wc -l)",
+		"echo paths=$("+gitRemote(dir, "diff-tree", "-r", "--no-renames", "--name-only", "HEAD", "$__t")+" | wc -l)",
 	)
 	return strings.Join(lines, "\n")
 }

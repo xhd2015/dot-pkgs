@@ -220,3 +220,69 @@ func TestForceDivergedHistories(t *testing.T) {
 	_, _ = gitOutput(remote, "worktree", "remove", "--force", res.Applied.Backup.Path)
 	_, _ = gitOutput(remote, "branch", "-D", res.Applied.Backup.Branch)
 }
+
+// TestExcludesKeepTrackedFiles locks the rule that a pattern only drops
+// *untracked* build output: a committed file inside artifacts/ is content and
+// must travel with the snapshot (an earlier implementation deleted it remotely).
+func TestExcludesKeepTrackedFiles(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "artifacts/tracked.py", "print(1)\n")
+	gitT(t, dir, "add", "-A")
+	gitT(t, dir, "commit", "-q", "-m", "tracked artifact")
+
+	// Untracked build output in the same directory must not appear at all.
+	writeFile(t, dir, "artifacts/untracked.bin", "binary")
+	snap, err := TakeSnapshot(dir, SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if snap.Dirty != 0 {
+		t.Fatalf("dirty = %d, want 0 (untracked build output is excluded, the tracked file is unchanged)", snap.Dirty)
+	}
+	files := gitT(t, dir, "ls-tree", "-r", "--name-only", snap.Tree)
+	if !strings.Contains(files, "artifacts/tracked.py") {
+		t.Fatalf("snapshot lost the tracked file:\n%s", files)
+	}
+	if strings.Contains(files, "artifacts/untracked.bin") {
+		t.Fatalf("snapshot kept the untracked build output:\n%s", files)
+	}
+	if snap.Tree != strings.TrimSpace(gitT(t, dir, "rev-parse", "HEAD^{tree}")) {
+		t.Fatal("a clean checkout with build output must still equal HEAD's tree")
+	}
+
+	// Editing the tracked file is a real change and has to be reported.
+	writeFile(t, dir, "artifacts/tracked.py", "print(2)\n")
+	snap2, err := TakeSnapshot(dir, SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if snap2.Dirty != 1 || snap2.Paths[0].Path != "artifacts/tracked.py" {
+		t.Fatalf("dirty = %d paths = %+v, want the tracked artifact", snap2.Dirty, snap2.Paths)
+	}
+}
+
+// TestSyncCarriesTrackedFilesUnderExcludedDirs is the sync-level guard: the
+// remote must end up with the committed file, not lose it.
+func TestSyncCarriesTrackedFilesUnderExcludedDirs(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "artifacts/tracked.py", "print(1)\n")
+	gitT(t, local, "add", "-A")
+	gitT(t, local, "commit", "-q", "-m", "tracked artifact")
+	writeFile(t, local, "artifacts/tracked.py", "print(2)\n") // modify it
+	writeFile(t, local, "artifacts/untracked.bin", strings.Repeat("x", 4096))
+
+	up := &dirUploader{dir: remote}
+	if _, err := Sync(context.Background(), syncOpts(local, remote, up)); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	content, err := os.ReadFile(filepath.Join(remote, "artifacts/tracked.py"))
+	if err != nil {
+		t.Fatalf("tracked artifact missing on the remote: %v", err)
+	}
+	if string(content) != "print(2)\n" {
+		t.Fatalf("tracked artifact = %q, want the modified content", content)
+	}
+	if _, err := os.Stat(filepath.Join(remote, "artifacts/untracked.bin")); err == nil {
+		t.Fatal("untracked build output should not have been transferred")
+	}
+}

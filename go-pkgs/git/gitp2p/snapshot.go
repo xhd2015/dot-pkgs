@@ -68,7 +68,14 @@ func TakeSnapshot(dir string, o SnapshotOptions) (Snapshot, error) {
 	defer os.Remove(idxPath)
 	env := map[string]string{"GIT_INDEX_FILE": idxPath}
 
-	tree, err := filteredTree(dir, env, "HEAD", o.excludes(), true)
+	// Which paths to leave out: only the *untracked* ones under the excluded
+	// directories. A committed file inside artifacts/ is real content and must
+	// travel with the snapshot.
+	drop, err := untrackedUnder(dir, o.excludes())
+	if err != nil {
+		return s, err
+	}
+	tree, err := filteredTree(dir, env, "HEAD", drop, true)
 	if err != nil {
 		return s, err
 	}
@@ -84,23 +91,36 @@ func TakeSnapshot(dir string, o SnapshotOptions) (Snapshot, error) {
 	return s, nil
 }
 
-// SnapshotTree is the tree id of rev with the same excludes applied, so it can
-// be compared against TakeSnapshot(...).Tree: an unfiltered HEAD tree would
-// differ from a filtered snapshot whenever an excluded directory exists.
-func SnapshotTree(dir, rev string, excludes []string) (string, error) {
-	idx, err := os.CreateTemp("", "gitp2p-head-")
-	if err != nil {
-		return "", fmt.Errorf("gitp2p: temp index: %w", err)
-	}
-	idxPath := idx.Name()
-	_ = idx.Close()
-	defer os.Remove(idxPath)
-	return filteredTree(dir, map[string]string{"GIT_INDEX_FILE": idxPath}, rev, excludes, false)
+// SnapshotTree is the tree id of rev. Excludes never apply to committed paths,
+// so this needs no filtering: it is directly comparable with TakeSnapshot's Tree.
+func SnapshotTree(dir, rev string, _ []string) (string, error) {
+	return headTree(dir, rev)
 }
 
-// filteredTree stages rev (and optionally the working tree), drops the excluded
-// paths and returns the resulting tree id.
-func filteredTree(dir string, env map[string]string, rev string, excludes []string, withWorktree bool) (string, error) {
+// untrackedUnder lists the files that are untracked in the working tree and
+// fall under one of the patterns. Only these are excluded from a snapshot.
+func untrackedUnder(dir string, patterns []string) ([]string, error) {
+	patterns = normalizeExcludes(patterns)
+	if len(patterns) == 0 {
+		return nil, nil
+	}
+	args := append([]string{"ls-files", "-z", "--others", "--exclude-standard", "--"}, patterns...)
+	out, err := gitOutput(dir, args...)
+	if err != nil {
+		return nil, fmt.Errorf("gitp2p: list untracked: %w", err)
+	}
+	var paths []string
+	for _, p := range strings.Split(out, "\x00") {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths, nil
+}
+
+// filteredTree stages rev (and optionally the working tree), removes the given
+// paths from the index and returns the resulting tree id.
+func filteredTree(dir string, env map[string]string, rev string, drop []string, withWorktree bool) (string, error) {
 	if _, err := gitOutputEnv(dir, env, "read-tree", rev); err != nil {
 		return "", fmt.Errorf("gitp2p: read-tree %s: %w", rev, err)
 	}
@@ -109,20 +129,40 @@ func filteredTree(dir string, env map[string]string, rev string, excludes []stri
 			return "", fmt.Errorf("gitp2p: stage worktree: %w", err)
 		}
 	}
-	for _, p := range excludes {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
+	if len(drop) > 0 {
+		// --force-remove takes NUL-separated paths on stdin, which keeps spaces
+		// and newlines in file names intact.
+		input := strings.Join(drop, "\x00") + "\x00"
+		if _, err := gitInputEnv(dir, env, input, "update-index", "-z", "--force-remove", "--stdin"); err != nil {
+			return "", fmt.Errorf("gitp2p: drop excluded paths: %w", err)
 		}
-		// -f is required once the index differs from the commit. --ignore-unmatch
-		// keeps a missing path from failing the whole snapshot.
-		_, _ = gitOutputEnv(dir, env, "rm", "-r", "-q", "-f", "--cached", "--ignore-unmatch", p)
 	}
 	tree, err := gitOutputEnv(dir, env, "write-tree")
 	if err != nil {
 		return "", fmt.Errorf("gitp2p: write-tree: %w", err)
 	}
 	return strings.TrimSpace(tree), nil
+}
+
+// gitInputEnv runs git with the given stdin and extra environment.
+func gitInputEnv(dir string, env map[string]string, input string, args ...string) (string, error) {
+	full := append([]string{"-C", dir}, args...)
+	cmd := exec.Command("git", full...)
+	if len(env) > 0 {
+		cmd.Env = os.Environ()
+		for k, v := range env {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+	}
+	cmd.Stdin = strings.NewReader(input)
+	out, err := cmd.Output()
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
+			return "", fmt.Errorf("%s", firstLine(string(ee.Stderr)))
+		}
+		return "", err
+	}
+	return string(out), nil
 }
 
 // headTree is the tree id of a commit, used to tell "modified" from "untouched".
