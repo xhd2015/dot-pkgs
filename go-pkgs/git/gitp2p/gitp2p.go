@@ -148,6 +148,14 @@ func RemoteSnapshotScript(dir string, excludes []string) string {
 		"__ht=$("+gitRemote(dir, "write-tree")+") || exit 33",
 		"echo head_tree=$__ht",
 		gitRemote(dir, "add", "-A")+" || exit 34",
+	)
+	// add -A stages the excluded paths again, so the exclusion has to be applied
+	// a second time before the worktree tree is written; otherwise every
+	// checkout with build output reports those paths as changes.
+	for _, e := range normalizeExcludes(excludes) {
+		lines = append(lines, "git rm -r -q -f --cached --ignore-unmatch "+shellQuote(e)+" >/dev/null 2>&1")
+	}
+	lines = append(lines,
 		"__t=$("+gitRemote(dir, "write-tree")+") || exit 35",
 		"echo tree=$__t",
 		// paths counts what a sync would actually transfer, so excluded build

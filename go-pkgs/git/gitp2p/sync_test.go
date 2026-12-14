@@ -3,6 +3,7 @@ package gitp2p
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -423,4 +424,48 @@ func withoutExcluded(porcelain string) string {
 		kept = append(kept, line)
 	}
 	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+// TestRemoteSnapshotScriptMatchesLocalSnapshot runs the exact shell the remote
+// host runs and compares it with the in-process snapshot. It is the guard for
+// ordering bugs in that script (staging the worktree re-adds excluded paths).
+func TestRemoteSnapshotScriptMatchesLocalSnapshot(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "tracked.txt", "keep\n")
+	gitT(t, dir, "add", "-A")
+	gitT(t, dir, "commit", "-q", "-m", "tracked")
+	writeFile(t, dir, "artifacts/build.bin", "binary")
+	writeFile(t, dir, ".build/cache.bin", "cache")
+	writeFile(t, dir, "modified.txt", "new file\n")
+	writeFile(t, dir, "tracked.txt", "changed\n")
+
+	want, err := TakeSnapshot(dir, SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("local snapshot: %v", err)
+	}
+	script := RemoteSnapshotScript(dir, DefaultExcludes())
+	cmd := exec.Command("sh", "-c", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("script failed: %v\n%s", err, out)
+	}
+	got, err := ParseRemoteFacts(dir, string(out))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if got.Head != want.Head {
+		t.Fatalf("head = %s want %s", got.Head, want.Head)
+	}
+	if got.Tree != want.Tree {
+		t.Fatalf("tree = %s want %s\nscript output:\n%s", got.Tree, want.Tree, out)
+	}
+	if got.HeadTree, err = SnapshotTree(dir, "HEAD", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got.Tree == got.HeadTree {
+		t.Fatal("fixture is not dirty; the test would prove nothing")
+	}
+	if got.Dirty != want.Dirty {
+		t.Fatalf("paths = %d want %d", got.Dirty, want.Dirty)
+	}
 }
