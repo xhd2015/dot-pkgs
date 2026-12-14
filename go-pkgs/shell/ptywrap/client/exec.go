@@ -36,10 +36,34 @@ type ExecOptions struct {
 	// events if both stdin and stdout are TTYs. Tests set this to true
 	// to drive the client with in-memory pipes.
 	SkipTTYCheck bool
+
+	// User is the remote user the command runs as. The server uses it to
+	// resolve "~" / relative TmpCredentials paths and to chown the files.
+	User string
+
+	// TmpCredentials are installed on the server for the duration of this
+	// command only and removed afterwards (including client disconnect and
+	// server restart). Omitted from the request when empty, so requests
+	// without credentials stay byte-identical to older clients.
+	TmpCredentials []ExecTmpCredential
+}
+
+// ExecTmpCredential is one short-lived credential file for an exec call.
+type ExecTmpCredential struct {
+	// Path is absolute, "~/..." or relative to the target user's home.
+	Path string `json:"path"`
+	// Data is the obfuscated payload (see dot-pkgs file/tmpcred.Obfuscate).
+	Data string `json:"data"`
+	// Mode may only be "0600".
+	Mode string `json:"mode,omitempty"`
 }
 
 type execRequest struct {
 	Argv []string `json:"argv"`
+	// Optional; omitted when empty so the wire format stays compatible with
+	// servers that predate temporary credentials.
+	User           string              `json:"user,omitempty"`
+	TmpCredentials []ExecTmpCredential `json:"tmp_credentials,omitempty"`
 }
 
 type execServerMessage struct {
@@ -93,7 +117,8 @@ func RunExec(c *Client, opts ExecOptions) (int, error) {
 	defer conn.Close()
 
 	writer := &wsWriter{conn: conn}
-	if err := writer.writeJSON(execRequest{Argv: opts.Argv}); err != nil {
+	req := execRequest{Argv: opts.Argv, User: opts.User, TmpCredentials: opts.TmpCredentials}
+	if err := writer.writeJSON(req); err != nil {
 		return 0, fmt.Errorf("send exec request: %w", err)
 	}
 
