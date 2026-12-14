@@ -471,3 +471,41 @@ func TestRemoteSnapshotScriptMatchesLocalSnapshot(t *testing.T) {
 		t.Fatalf("paths = %d want %d", got.Dirty, want.Dirty)
 	}
 }
+
+// TestSyncRemovesFileItCreatedEarlier guards the case where a file shipped by a
+// previous sync is deleted locally: it is untracked on the remote, so read-tree
+// alone would leave it behind and the two checkouts would never match again.
+func TestSyncRemovesFileItCreatedEarlier(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "ephemeral.txt", "first\n")
+	writeFile(t, local, "mod.txt", "one\n")
+
+	up := &dirUploader{dir: remote}
+	if _, err := Sync(context.Background(), syncOpts(local, remote, up)); err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(remote, "ephemeral.txt")); err != nil {
+		t.Fatalf("first sync did not deliver the file: %v", err)
+	}
+
+	// Now delete it locally and sync again.
+	if err := os.Remove(filepath.Join(local, "ephemeral.txt")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err != nil {
+		t.Fatalf("second sync: %v", err)
+	}
+	if res.Noop {
+		t.Fatal("the second sync should have work to do")
+	}
+	if _, err := os.Stat(filepath.Join(remote, "ephemeral.txt")); err == nil {
+		t.Fatal("the stale file is still on the remote")
+	}
+	if got, want := statusPorcelain(t, remote), statusPorcelain(t, local); got != want {
+		t.Fatalf("remote status:\n%s\nwant:\n%s", got, want)
+	}
+	if got, want := probeDir(t, remote, nil).Tree, probeDir(t, local, nil).Tree; got != want {
+		t.Fatalf("trees still differ: %s vs %s", got, want)
+	}
+}

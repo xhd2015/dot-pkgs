@@ -3,6 +3,7 @@ package gitp2p
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -181,6 +182,13 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		action = "ff+files"
 	}
 
+	// Files this tool created on an earlier sync are untracked here, so
+	// read-tree cannot know about them: remove the ones the new snapshot no
+	// longer contains, or the two checkouts would keep differing forever.
+	if err := dropStaleSnapshotFiles(o.Dir, o.Snapshot); err != nil {
+		return res, err
+	}
+
 	after, err := TakeSnapshot(o.Dir, SnapshotOptions{Excludes: excludesOrDefault(o.Excludes)})
 	if err != nil {
 		return res, err
@@ -204,6 +212,53 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	}
 	res.Ms = time.Since(start).Milliseconds()
 	return res, nil
+}
+
+// dropStaleSnapshotFiles removes paths that the previous sync created and the new
+// snapshot does not have. Only files recorded in refs/gitp2p/last-sync are
+// touched, so nothing the user put there is at risk.
+func dropStaleSnapshotFiles(dir, snapshot string) error {
+	out, err := gitOutput(dir, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync")
+	if err != nil {
+		return nil // nothing was applied here before
+	}
+	prev := strings.TrimSpace(out)
+	if prev == "" || prev == snapshot {
+		return nil
+	}
+	prevFiles, err := treeFiles(dir, prev)
+	if err != nil {
+		return err
+	}
+	nextFiles, err := treeFiles(dir, snapshot)
+	if err != nil {
+		return err
+	}
+	for path := range prevFiles {
+		if _, keep := nextFiles[path]; keep {
+			continue
+		}
+		full := filepath.Join(dir, filepath.FromSlash(path))
+		if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("apply: remove stale %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// treeFiles lists the file paths of a commit-ish.
+func treeFiles(dir, rev string) (map[string]struct{}, error) {
+	out, err := gitOutput(dir, "ls-tree", "-r", "-z", "--name-only", rev)
+	if err != nil {
+		return nil, fmt.Errorf("apply: list %s: %w", rev, err)
+	}
+	files := make(map[string]struct{})
+	for _, p := range strings.Split(out, "\x00") {
+		if p != "" {
+			files[p] = struct{}{}
+		}
+	}
+	return files, nil
 }
 
 func isHexSHA(s string) bool {

@@ -211,6 +211,9 @@ func TestForceDivergedHistories(t *testing.T) {
 	if got, want := strings.TrimSpace(gitT(t, remote, "rev-parse", "HEAD")), strings.TrimSpace(gitT(t, local, "rev-parse", "HEAD")); got != want {
 		t.Fatalf("remote HEAD = %s, want %s", got, want)
 	}
+	if res.State != StateDiverged {
+		t.Fatalf("state = %s, want diverged", res.State)
+	}
 	if res.Applied == nil || res.Applied.Backup == nil {
 		t.Fatal("no backup for the diverged force")
 	}
