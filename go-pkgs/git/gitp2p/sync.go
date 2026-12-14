@@ -17,16 +17,20 @@ type SyncRequest struct {
 	Excludes []string
 	Paths    int
 	Bytes    int64
+	Force    bool
 }
 
 // SyncResponse is the server's report.
 type SyncResponse struct {
-	Action     string `json:"action"` // "ff", "files" or "ff+files"
-	HeadBefore string `json:"head_before"`
-	HeadAfter  string `json:"head_after"`
-	TreeAfter  string `json:"tree_after"`
-	Paths      int    `json:"paths"`
-	Ms         int64  `json:"ms"`
+	Action     string     `json:"action"` // "ff", "files", "ff+files" (prefixed with force+ when forced)
+	HeadBefore string     `json:"head_before"`
+	HeadAfter  string     `json:"head_after"`
+	TreeAfter  string     `json:"tree_after"`
+	Paths      int        `json:"paths"`
+	Ms         int64      `json:"ms"`
+	Forced     bool       `json:"forced,omitempty"`
+	Backup     *Backup    `json:"backup,omitempty"`
+	Discarded  *Discarded `json:"discarded,omitempty"`
 }
 
 // RemoteProber reports the remote checkout's state over the caller's transport
@@ -55,12 +59,16 @@ func (e *ConflictError) Error() string {
 }
 
 // SyncOptions configures Sync.
+//
+// Force makes the remote match this machine even when that destroys work only
+// the remote had; the server backs the remote up first.
 type SyncOptions struct {
 	Local  string
 	Remote string
 
 	Excludes []string
 	DryRun   bool
+	Force    bool
 	MaxBytes int64
 	MaxPaths int
 	TempDir  string
@@ -141,11 +149,17 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	case StateIdentical, StateAhead:
 		// A fast-forward is safe: the remote has nothing we lack.
 	case StateBehind:
+		if o.Force {
+			break
+		}
 		return res, &ConflictError{
 			Reason: fmt.Sprintf("remote has %d commit(s) this machine does not have", res.Behind),
 			Detail: []string{"run `gitp2p status` to inspect, or fetch them first"},
 		}
 	case StateDiverged:
+		if o.Force {
+			break
+		}
 		return res, &ConflictError{
 			Reason: fmt.Sprintf("histories diverged (local ahead %d, remote ahead %d)", res.Ahead, res.Behind),
 		}
@@ -161,7 +175,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		// there.
 		remoteUntouched := remote.HeadTree != "" && remote.Tree == remote.HeadTree
 		remoteIsOurs := remote.LastSyncTree != "" && remote.Tree == remote.LastSyncTree
-		if !remoteUntouched && !remoteIsOurs {
+		if !remoteUntouched && !remoteIsOurs && !o.Force {
 			return res, &ConflictError{
 				Reason: fmt.Sprintf("remote has %d uncommitted path(s) this machine never pushed", remote.Dirty),
 				Detail: []string{"these edits exist only on the remote; sync will not overwrite them"},
@@ -170,9 +184,9 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	}
 
 	switch {
-	case res.State == StateAhead && filesDiffer:
+	case (res.State == StateAhead || res.State == StateBehind || res.State == StateDiverged) && filesDiffer:
 		res.Action = "ff+files"
-	case res.State == StateAhead:
+	case res.State == StateAhead || res.State == StateBehind || res.State == StateDiverged:
 		res.Action = "ff"
 	case filesDiffer:
 		res.Action = "files"
@@ -180,6 +194,9 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		res.Action = "noop"
 		res.Noop = true
 		return res, nil
+	}
+	if o.Force {
+		res.Action = "force+" + res.Action
 	}
 
 	// ---- build the payload ------------------------------------------------
@@ -236,6 +253,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		Excludes: excludes,
 		Paths:    local.Dirty,
 		Bytes:    res.Bytes,
+		Force:    o.Force,
 	}, bundle)
 	if err != nil {
 		return res, err

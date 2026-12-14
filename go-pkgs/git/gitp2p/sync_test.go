@@ -96,6 +96,7 @@ func (u *dirUploader) UploadSync(ctx context.Context, req SyncRequest, bundle []
 		Target:     req.Target,
 		Snapshot:   req.Snapshot,
 		Excludes:   req.Excludes,
+		Force:      req.Force,
 	})
 	if err != nil {
 		return SyncResponse{}, err
@@ -103,6 +104,7 @@ func (u *dirUploader) UploadSync(ctx context.Context, req SyncRequest, bundle []
 	return SyncResponse{
 		Action: res.Action, HeadBefore: res.HeadBefore, HeadAfter: res.HeadAfter,
 		TreeAfter: res.TreeAfter, Paths: res.Paths, Ms: res.Ms,
+		Forced: res.Forced, Backup: res.Backup, Discarded: res.Discarded,
 	}, nil
 }
 

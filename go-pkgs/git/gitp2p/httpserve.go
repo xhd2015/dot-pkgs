@@ -115,6 +115,8 @@ func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, dir string) 
 		Snapshot:       strings.TrimSpace(q.Get("snapshot")),
 		Excludes:       q["exclude"],
 		MaxBundleBytes: h.opts.MaxBundleBytes,
+		Force:          q.Get("force") == "1" || q.Get("force") == "true",
+		NoBackup:       q.Get("backup") == "0" || q.Get("backup") == "false",
 	}
 	if opts.Target == "" || opts.Snapshot == "" {
 		http.Error(w, "target and snapshot are required", http.StatusBadRequest)

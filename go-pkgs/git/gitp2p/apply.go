@@ -24,16 +24,31 @@ type ApplyOptions struct {
 	// MaxBundleBytes caps the payload (0 means no limit; the handler enforces
 	// its own limit while reading the body).
 	MaxBundleBytes int64
+	// Force overwrites remote work that this machine never pushed. A backup is
+	// taken first unless Backup is explicitly disabled.
+	Force bool
+	// NoBackup disables the backup even when Force is set (not recommended).
+	NoBackup bool
+}
+
+// Discarded records what a forced sync destroyed, so it can be reported.
+type Discarded struct {
+	Commits int      `json:"commits"`
+	Paths   []string `json:"paths,omitempty"`
+	Files   []string `json:"files,omitempty"`
 }
 
 // ApplyResult reports what changed.
 type ApplyResult struct {
-	Action     string `json:"action"`
-	HeadBefore string `json:"head_before"`
-	HeadAfter  string `json:"head_after"`
-	TreeAfter  string `json:"tree_after"`
-	Paths      int    `json:"paths"`
-	Ms         int64  `json:"ms"`
+	Action     string     `json:"action"`
+	HeadBefore string     `json:"head_before"`
+	HeadAfter  string     `json:"head_after"`
+	TreeAfter  string     `json:"tree_after"`
+	Paths      int        `json:"paths"`
+	Ms         int64      `json:"ms"`
+	Forced     bool       `json:"forced,omitempty"`
+	Backup     *Backup    `json:"backup,omitempty"`
+	Discarded  *Discarded `json:"discarded,omitempty"`
 }
 
 // ApplyBundle brings the checkout to the state described by target + snapshot.
@@ -76,10 +91,11 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	}
 	lastSyncTree, _ := gitOutput(o.Dir, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync^{tree}")
 	lastSyncTree = strings.TrimSpace(lastSyncTree)
-	if current.Tree != headTreeVal && (lastSyncTree == "" || current.Tree != lastSyncTree) {
+	remoteEdited := current.Tree != headTreeVal && (lastSyncTree == "" || current.Tree != lastSyncTree)
+	if remoteEdited && !o.Force {
 		return res, &ConflictError{
 			Reason: fmt.Sprintf("remote has %d uncommitted path(s) this machine never pushed", current.Dirty),
-			Detail: []string{"refusing to overwrite them"},
+			Detail: []string{"refusing to overwrite them; --force-match-local replaces them after a backup"},
 		}
 	}
 
@@ -97,18 +113,59 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		return res, fmt.Errorf("apply: target %s is not in the bundle", o.Target)
 	}
 
+	// --- forced sync: leave a way back, and say what is being dropped -------
+	if o.Force {
+		res.Forced = true
+		res.Discarded = &Discarded{}
+		if res.HeadBefore != o.Target {
+			if out, err := gitOutput(o.Dir, "rev-list", "--count", o.Target+".."+res.HeadBefore); err == nil {
+				fmt.Sscanf(strings.TrimSpace(out), "%d", &res.Discarded.Commits)
+			}
+		}
+		for _, c := range current.Paths {
+			res.Discarded.Paths = append(res.Discarded.Paths, c.Path)
+		}
+		if out, err := gitOutput(o.Dir, "clean", "-nd"); err == nil {
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+				line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "Would remove "))
+				if line != "" {
+					res.Discarded.Files = append(res.Discarded.Files, line)
+				}
+			}
+		}
+		if !o.NoBackup {
+			backup, backupErr := CreateBackup(o.Dir)
+			if backupErr != nil {
+				return res, fmt.Errorf("apply: refusing to force without a backup: %w", backupErr)
+			}
+			res.Backup = &backup
+		}
+	}
+
 	// --- move the pointer (fast-forward only) ------------------------------
 	action := "files"
 	if res.HeadBefore != o.Target {
-		if _, err := gitOutput(o.Dir, "merge-base", "--is-ancestor", res.HeadBefore, o.Target); err != nil {
-			return res, &ConflictError{
-				Reason: fmt.Sprintf("remote HEAD %s is not an ancestor of %s", short(res.HeadBefore), short(o.Target)),
+		if !o.Force {
+			if _, err := gitOutput(o.Dir, "merge-base", "--is-ancestor", res.HeadBefore, o.Target); err != nil {
+				return res, &ConflictError{
+					Reason: fmt.Sprintf("remote HEAD %s is not an ancestor of %s", short(res.HeadBefore), short(o.Target)),
+				}
 			}
 		}
 		if _, err := gitOutput(o.Dir, "reset", "--hard", o.Target); err != nil {
 			return res, fmt.Errorf("apply: reset: %w", err)
 		}
 		action = "ff"
+	}
+
+	if o.Force {
+		// Untracked files that only exist on the remote would keep the two
+		// checkouts different. This has to happen before the snapshot is
+		// applied: afterwards the client's own new files are untracked too and
+		// clean would delete them.
+		if _, err := gitOutput(o.Dir, "clean", "-fdq"); err != nil {
+			return res, fmt.Errorf("apply: clean untracked: %w", err)
+		}
 	}
 
 	// --- put the client's working tree in place ---------------------------
