@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1386,5 +1387,206 @@ func TestForceStagesOnlyIgnoredNotExcluded(t *testing.T) {
 	}
 	if snap2.Tree == "" {
 		t.Fatal("no tree")
+	}
+}
+
+// TestSeededSnapshotMatchesLegacy pins the equivalence the fast path relies on:
+// seeding the temporary index from the checkout's own index (stat cache reused)
+// must produce exactly the tree the old read-tree path produced, across the
+// states a working tree gets into.
+func TestSeededSnapshotMatchesLegacy(t *testing.T) {
+	// stagedOnly rebuilds the state in a fresh repository and returns its path.
+	setup := map[string]func(t *testing.T, dir string){
+		"clean": func(t *testing.T, dir string) {},
+		"modified": func(t *testing.T, dir string) {
+			writeFile(t, dir, "a.txt", "changed\n")
+		},
+		"untracked": func(t *testing.T, dir string) {
+			writeFile(t, dir, "new.txt", "new\n")
+		},
+		"staged then modified again": func(t *testing.T, dir string) {
+			writeFile(t, dir, "a.txt", "staged\n")
+			gitT(t, dir, "add", "a.txt")
+			writeFile(t, dir, "a.txt", "worktree\n")
+		},
+		"staged add removed from worktree": func(t *testing.T, dir string) {
+			writeFile(t, dir, "gone.txt", "x\n")
+			gitT(t, dir, "add", "gone.txt")
+			if err := os.Remove(filepath.Join(dir, "gone.txt")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"cached removal with the file still there": func(t *testing.T, dir string) {
+			gitT(t, dir, "rm", "-q", "--cached", "b.txt")
+		},
+		"staged deletion and a new file": func(t *testing.T, dir string) {
+			gitT(t, dir, "rm", "-q", "b.txt")
+			writeFile(t, dir, "c.txt", "c\n")
+			gitT(t, dir, "add", "c.txt")
+		},
+	}
+	for name, mutate := range setup {
+		t.Run(name, func(t *testing.T) {
+			dir := initRepo(t)
+			writeFile(t, dir, "a.txt", "a\n")
+			writeFile(t, dir, "b.txt", "b\n")
+			gitT(t, dir, "add", "-A")
+			gitT(t, dir, "commit", "-q", "-m", "base")
+			mutate(t, dir)
+
+			snap, err := TakeSnapshot(dir, SnapshotOptions{})
+			if err != nil {
+				t.Fatalf("snapshot: %v", err)
+			}
+			if snap.IndexFrom != "checkout" {
+				t.Fatalf("index_from = %q, want the seeded path", snap.IndexFrom)
+			}
+			// The old path: an empty index, read-tree HEAD, add -A, write-tree.
+			legacy := legacyTree(t, dir)
+			if snap.Tree != legacy {
+				t.Fatalf("seeded tree %s != legacy tree %s\nseeded files:\n%s\nlegacy files:\n%s",
+					snap.Tree, legacy,
+					gitT(t, dir, "ls-tree", "-r", "--name-only", snap.Tree),
+					gitT(t, dir, "ls-tree", "-r", "--name-only", legacy))
+			}
+		})
+	}
+}
+
+// legacyTree is the snapshot tree the old, unseeded staging produces.
+func legacyTree(t *testing.T, dir string) string {
+	t.Helper()
+	idx := filepath.Join(t.TempDir(), "index")
+	if err := os.WriteFile(idx, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := runWithIndex(t, dir, idx, "read-tree", "HEAD")
+	_ = out
+	runWithIndex(t, dir, idx, "add", "-A")
+	return strings.TrimSpace(runWithIndex(t, dir, idx, "write-tree"))
+}
+
+// runWithIndex runs git with GIT_INDEX_FILE set.
+func runWithIndex(t *testing.T, dir, idx string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_INDEX_FILE="+idx)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return string(out)
+}
+
+// TestSeededSnapshotFallsBackOnIndexFlags: assume-unchanged and skip-worktree
+// entries make a copied index hide a worktree change, so the snapshot must take
+// the old path — and still see the change.
+func TestSeededSnapshotFallsBackOnIndexFlags(t *testing.T) {
+	cases := map[string]string{
+		"assume-unchanged": "--assume-unchanged",
+		"skip-worktree":    "--skip-worktree",
+	}
+	for name, flag := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := initRepo(t)
+			writeFile(t, dir, "a.txt", "a\n")
+			gitT(t, dir, "add", "-A")
+			gitT(t, dir, "commit", "-q", "-m", "base")
+			gitT(t, dir, "update-index", flag, "a.txt")
+			writeFile(t, dir, "a.txt", "changed while flagged\n")
+
+			snap, err := TakeSnapshot(dir, SnapshotOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if snap.IndexFrom != "read-tree" {
+				t.Fatalf("index_from = %q, want the fallback path", snap.IndexFrom)
+			}
+			if got := strings.TrimSpace(gitT(t, dir, "show", snap.Tree+":a.txt")); got != "changed while flagged" {
+				t.Fatalf("the change was missed: %q", got)
+			}
+		})
+	}
+}
+
+// TestSnapshotWithoutIndexFallsBack: a checkout whose index is gone (or was never
+// written) still snapshots, through the old path.
+func TestSnapshotWithoutIndexFallsBack(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "a.txt", "a\n")
+	gitT(t, dir, "add", "-A")
+	gitT(t, dir, "commit", "-q", "-m", "base")
+	writeFile(t, dir, "a.txt", "changed\n")
+	// Move the index away for the duration of the snapshot.
+	real := filepath.Join(dir, ".git", "index")
+	saved := real + ".saved"
+	if err := os.Rename(real, saved); err != nil {
+		t.Skipf("no index to move: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Rename(saved, real) })
+
+	snap, err := TakeSnapshot(dir, SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("snapshot without an index: %v", err)
+	}
+	if snap.IndexFrom != "read-tree" {
+		t.Fatalf("index_from = %q, want the fallback", snap.IndexFrom)
+	}
+	if got := strings.TrimSpace(gitT(t, dir, "show", snap.Tree+":a.txt")); got != "changed" {
+		t.Fatalf("snapshot content = %q", got)
+	}
+}
+
+// TestSeededSnapshotKeepsExclusions: reuse of the stat cache must not change what
+// the exclusion set removes.
+func TestSeededSnapshotKeepsExclusions(t *testing.T) {
+	dir := initRepo(t)
+	writeIgnore(t, dir, "dist/\n")
+	writeFile(t, dir, "a.txt", "a\n")
+	writeFile(t, dir, "dist/out.js", "out\n")
+	gitT(t, dir, "add", "-A")
+	gitT(t, dir, "commit", "-q", "-m", "base")
+
+	snap, err := TakeSnapshot(dir, SnapshotOptions{Excludes: []string{"dist/"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.IndexFrom != "checkout" {
+		t.Fatalf("index_from = %q", snap.IndexFrom)
+	}
+	files := gitT(t, dir, "ls-tree", "-r", "--name-only", snap.Tree)
+	if strings.Contains(files, "dist/out.js") {
+		t.Fatalf("excluded file leaked:\n%s", files)
+	}
+}
+
+// TestSeededSnapshotSeesARacyChange: a file rewritten in the same second, with
+// the same size, is the classic case where a stat cache lies. The copy keeps the
+// original index's timestamp so git's racy check still fires and the change is
+// seen — exactly what `git status` does on the real index.
+func TestSeededSnapshotSeesARacyChange(t *testing.T) {
+	dir := initRepo(t)
+	writeFile(t, dir, "f.txt", "one\n")
+	gitT(t, dir, "add", "-A")
+	gitT(t, dir, "commit", "-q", "-m", "base")
+	// Settle the index, then touch the file so its mtime and the index's mtime
+	// fall in the same second with the same size.
+	gitT(t, dir, "update-index", "--refresh")
+	idxPath := filepath.Join(dir, ".git", "index")
+	info, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "f.txt", "two\n")
+	if err := os.Chtimes(filepath.Join(dir, "f.txt"), info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := TakeSnapshot(dir, SnapshotOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(gitT(t, dir, "show", snap.Tree+":f.txt")); got != "two" {
+		t.Fatalf("a same-second same-size change was missed: %q (index_from=%s)", got, snap.IndexFrom)
 	}
 }

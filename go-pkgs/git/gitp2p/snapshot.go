@@ -2,8 +2,10 @@ package gitp2p
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -27,6 +29,10 @@ type Snapshot struct {
 	Paths []Change `json:"paths"`
 	Dirty int      `json:"dirty"`
 	Bytes int64    `json:"bytes"`
+	// IndexFrom says where the temporary index was seeded from: "checkout" when
+	// the checkout's own index was copied (stat cache reused, only changed files
+	// hashed), "read-tree" when it started empty and staged everything.
+	IndexFrom string `json:"index_from,omitempty"`
 }
 
 // DefaultExcludes are build outputs that are not worth moving between machines.
@@ -75,11 +81,24 @@ func TakeSnapshot(dir string, o SnapshotOptions) (Snapshot, error) {
 	defer os.Remove(idxPath)
 	env := map[string]string{"GIT_INDEX_FILE": idxPath}
 
+	// Staging from an index without stat information hashes every file in the
+	// working tree. A copy of the checkout's own index carries that cache, so
+	// `add -A` only hashes what actually changed — unless the index sets a flag
+	// that would make it lie (assume-unchanged, skip-worktree), in which case the
+	// old, slower path is taken and the result is exactly what it always was.
+	seeded := seedIndexFromCheckout(dir, idxPath)
+	skipReadTree := seeded
+	if seeded {
+		s.IndexFrom = "checkout"
+	} else {
+		s.IndexFrom = "read-tree"
+	}
+
 	// Nested checkouts are other worktrees, never content of this one: they stay
 	// out of the snapshot in every ignore mode, on both sides, whether or not the
 	// repository gitignores them.
 	entries := append(normalizeExcludes(o.excludes()), nestedCheckouts(dir)...)
-	tree, err := filteredTree(dir, env, "HEAD", entries, true, o.IncludeIgnored)
+	tree, err := filteredTree(dir, env, "HEAD", entries, true, o.IncludeIgnored, skipReadTree)
 	if err != nil {
 		return s, err
 	}
@@ -123,9 +142,11 @@ func untrackedPaths(dir string) ([]string, error) {
 // The exclusion is applied to index entries rather than to `ls-files --others`:
 // nested repositories show up as gitlinks only once staged, and committed
 // content (even inside an excluded directory) must never be dropped.
-func filteredTree(dir string, env map[string]string, rev string, entries []string, withWorktree, includeIgnored bool) (string, error) {
-	if _, err := gitOutputEnv(dir, env, "read-tree", rev); err != nil {
-		return "", fmt.Errorf("gitp2p: read-tree %s: %w", rev, err)
+func filteredTree(dir string, env map[string]string, rev string, entries []string, withWorktree, includeIgnored, seeded bool) (string, error) {
+	if !seeded {
+		if _, err := gitOutputEnv(dir, env, "read-tree", rev); err != nil {
+			return "", fmt.Errorf("gitp2p: read-tree %s: %w", rev, err)
+		}
 	}
 	if withWorktree {
 		// Stage what git would stage by itself: tracked changes and untracked
@@ -161,6 +182,62 @@ func filteredTree(dir string, env map[string]string, rev string, entries []strin
 		return "", fmt.Errorf("gitp2p: write-tree: %w", err)
 	}
 	return strings.TrimSpace(tree), nil
+}
+
+// seedIndexFromCheckout copies the checkout's own index over the temporary one,
+// so the staging that follows reuses its stat cache. It reports false — and the
+// caller falls back to staging from the tree — when the index cannot be read or
+// carries flags that would make it skip a change in the working tree:
+// assume-unchanged (lower case in ls-files -v) and skip-worktree (S, sparse
+// checkouts), which the old path implicitly cleared by rebuilding from HEAD.
+func seedIndexFromCheckout(dir, dst string) bool {
+	out, err := gitOutput(dir, "ls-files", "-v")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "H ") {
+			return false
+		}
+	}
+	real, err := gitOutput(dir, "rev-parse", "--git-path", "index")
+	if err != nil {
+		return false
+	}
+	src := strings.TrimSpace(real)
+	if src == "" {
+		return false
+	}
+	if !filepath.IsAbs(src) {
+		src = filepath.Join(dir, src)
+	}
+	info, err := os.Stat(src)
+	if err != nil {
+		return false // no index yet: nothing to seed from
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return false
+	}
+	defer in.Close()
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return false
+	}
+	_, copyErr := io.Copy(f, in)
+	closeErr := f.Close()
+	if copyErr != nil || closeErr != nil {
+		return false
+	}
+	// Give the copy the original's timestamp. Git decides whether an entry is
+	// "racily clean" by comparing its mtime with the index file's own mtime; a
+	// fresh timestamp would make every entry look settled and hide a file changed
+	// in the same second as the index was written (same size, same mtime).
+	_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
+	return true
 }
 
 // stageIgnoredNotExcluded adds the ignored files the shared exclusion set does
