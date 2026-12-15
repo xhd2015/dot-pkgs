@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newHandler(t *testing.T, roots ...string) *httptest.Server {
@@ -252,5 +253,125 @@ func TestSyncRouteRejectsGet(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d want 405", resp.StatusCode)
+	}
+}
+
+// TestTildeExpandsBeforeValidation locks the order that used to be wrong: "~/x"
+// is not an absolute path, so expansion has to happen before the path is
+// validated, otherwise --user never works.
+func TestTildeExpandsBeforeValidation(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory")
+	}
+	srv := newHandler(t, home)
+
+	// A home-relative path that is not a repository: the answer has to be "not a
+	// git repository", not "repository must be an absolute path".
+	missing := "~/gitp2p-does-not-exist-" + filepath.Base(t.TempDir())
+
+	body, err := json.Marshal(FactsRequest{Mode: IgnoreUnion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := httpPostJSON(srv.URL+"/"+EncodeRepo(missing)+"/facts", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	msg, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("facts status = %d body = %s, want 404 (path was expanded, then rejected)", resp.StatusCode, msg)
+	}
+	if strings.Contains(string(msg), "absolute path") {
+		t.Fatalf("path was validated before expansion: %s", msg)
+	}
+
+	// The same for /sync: the meta part carries the user whose home to expand.
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	metaPart, err := mw.CreateFormField("meta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewEncoder(metaPart).Encode(SyncRequest{
+		Repo: missing, Target: strings.Repeat("a", 40), Snapshot: strings.Repeat("b", 40),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bundlePart, err := mw.CreateFormFile("bundle", "b.bundle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bundlePart.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resp2, err := http.Post(srv.URL+"/"+EncodeRepo(missing)+"/sync", mw.FormDataContentType(), &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	msg2, _ := io.ReadAll(resp2.Body)
+	if resp2.StatusCode == http.StatusBadRequest && strings.Contains(string(msg2), "absolute path") {
+		t.Fatalf("/sync validated the path before expansion: %s", msg2)
+	}
+}
+
+func TestExpandUser(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home directory")
+	}
+	got, err := ExpandUser("~/src/x", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != filepath.Join(home, "src/x") {
+		t.Fatalf("ExpandUser = %q, want under %q", got, home)
+	}
+	if passthrough, err := ExpandUser("/abs/path", ""); err != nil || passthrough != "/abs/path" {
+		t.Fatalf("absolute path changed: %q %v", passthrough, err)
+	}
+	if _, err := ExpandUser("~other/x", ""); err == nil {
+		t.Fatal("expected an error for a home-relative path with a user prefix")
+	}
+}
+
+// TestSyncLockSerialisesPerCheckout covers the concurrency guard: a second sync
+// on the same checkout is refused instead of interleaving with the first.
+func TestSyncLockSerialisesPerCheckout(t *testing.T) {
+	dir := t.TempDir()
+	unlock, ok := lockCheckout(dir)
+	if !ok {
+		t.Fatal("first lock was refused")
+	}
+	if _, second := lockCheckout(dir); second {
+		t.Fatal("second lock on the same checkout was granted")
+	}
+	unlock()
+	if release, third := lockCheckout(dir); !third {
+		t.Fatal("lock was not released")
+	} else {
+		release()
+	}
+	// A different checkout is independent.
+	other := t.TempDir()
+	unlockA, okA := lockCheckout(dir)
+	unlockB, okB := lockCheckout(other)
+	if !okA || !okB {
+		t.Fatal("locks on different checkouts must not block each other")
+	}
+	unlockA()
+	unlockB()
+}
+
+// TestSyncTimeoutFails makes sure a hung git command surfaces as an error rather
+// than blocking the request forever.
+func TestSyncTimeoutFails(t *testing.T) {
+	if _, err := gitOutputTimeout(t.TempDir(), time.Millisecond, "gc", "--quiet"); err == nil {
+		t.Fatal("expected a timeout error")
 	}
 }

@@ -30,6 +30,8 @@ type ApplyOptions struct {
 	Force bool
 	// NoBackup disables the backup even when Force is set (not recommended).
 	NoBackup bool
+	// Timeout bounds each git invocation (0 means DefaultGitTimeout).
+	Timeout time.Duration
 }
 
 // Discarded records what a forced sync destroyed, so it can be reported.
@@ -58,8 +60,15 @@ type ApplyResult struct {
 // unmodified relative to its own HEAD or identical to the snapshot recorded by
 // the previous apply (refs/gitp2p/last-sync). That is what makes a repeated
 // sync safe: the "dirt" left behind by the previous sync is recognised as ours.
+// DefaultGitTimeout bounds one git command run while applying a sync: a stalled
+// fetch or read-tree must fail instead of hanging the request forever.
+const DefaultGitTimeout = 120 * time.Second
+
 func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	start := time.Now()
+	if o.Timeout <= 0 {
+		o.Timeout = DefaultGitTimeout
+	}
 	var res ApplyResult
 	if o.Dir == "" || o.BundlePath == "" || o.Target == "" || o.Snapshot == "" {
 		return res, fmt.Errorf("apply: dir, bundle, target and snapshot are required")
@@ -73,7 +82,7 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		}
 	}
 
-	headBefore, err := gitOutput(o.Dir, "rev-parse", "HEAD")
+	headBefore, err := gitIn(o, "rev-parse", "HEAD")
 	if err != nil {
 		return res, fmt.Errorf("apply: %s is not a git worktree: %w", o.Dir, err)
 	}
@@ -90,7 +99,7 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	if err != nil {
 		return res, err
 	}
-	lastSyncTree, _ := gitOutput(o.Dir, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync^{tree}")
+	lastSyncTree, _ := gitIn(o, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync^{tree}")
 	lastSyncTree = strings.TrimSpace(lastSyncTree)
 	remoteEdited := current.Tree != headTreeVal && (lastSyncTree == "" || current.Tree != lastSyncTree)
 	if remoteEdited && !o.Force {
@@ -101,16 +110,16 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	}
 
 	// --- bring the objects in ---------------------------------------------
-	if _, err := gitOutput(o.Dir, "bundle", "verify", o.BundlePath); err != nil {
+	if _, err := gitIn(o, "bundle", "verify", o.BundlePath); err != nil {
 		return res, fmt.Errorf("apply: verify bundle: %w", err)
 	}
-	if _, err := gitOutput(o.Dir, "fetch", "--quiet", "--no-tags", o.BundlePath, "refs/gitp2p/snap"); err != nil {
+	if _, err := gitIn(o, "fetch", "--quiet", "--no-tags", o.BundlePath, "refs/gitp2p/snap"); err != nil {
 		return res, fmt.Errorf("apply: fetch bundle: %w", err)
 	}
-	if _, err := gitOutput(o.Dir, "cat-file", "-e", o.Snapshot+"^{commit}"); err != nil {
+	if _, err := gitIn(o, "cat-file", "-e", o.Snapshot+"^{commit}"); err != nil {
 		return res, fmt.Errorf("apply: snapshot %s is not in the bundle", o.Snapshot)
 	}
-	if _, err := gitOutput(o.Dir, "cat-file", "-e", o.Target+"^{commit}"); err != nil {
+	if _, err := gitIn(o, "cat-file", "-e", o.Target+"^{commit}"); err != nil {
 		return res, fmt.Errorf("apply: target %s is not in the bundle", o.Target)
 	}
 
@@ -119,7 +128,7 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		res.Forced = true
 		res.Discarded = &Discarded{}
 		if res.HeadBefore != o.Target {
-			if out, err := gitOutput(o.Dir, "rev-list", "--count", o.Target+".."+res.HeadBefore); err == nil {
+			if out, err := gitIn(o, "rev-list", "--count", o.Target+".."+res.HeadBefore); err == nil {
 				fmt.Sscanf(strings.TrimSpace(out), "%d", &res.Discarded.Commits)
 			}
 		}
@@ -145,13 +154,13 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	action := "files"
 	if res.HeadBefore != o.Target {
 		if !o.Force {
-			if _, err := gitOutput(o.Dir, "merge-base", "--is-ancestor", res.HeadBefore, o.Target); err != nil {
+			if _, err := gitIn(o, "merge-base", "--is-ancestor", res.HeadBefore, o.Target); err != nil {
 				return res, &ConflictError{
 					Reason: fmt.Sprintf("remote HEAD %s is not an ancestor of %s", short(res.HeadBefore), short(o.Target)),
 				}
 			}
 		}
-		if _, err := gitOutput(o.Dir, "reset", "--hard", o.Target); err != nil {
+		if _, err := gitIn(o, "reset", "--hard", o.Target); err != nil {
 			return res, fmt.Errorf("apply: reset: %w", err)
 		}
 		action = "ff"
@@ -176,10 +185,10 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	// --- put the client's working tree in place ---------------------------
 	// read-tree moves index + working tree to the snapshot without moving HEAD,
 	// so `git status` afterwards reports exactly the client's uncommitted state.
-	if _, err := gitOutput(o.Dir, "read-tree", "-u", "--reset", o.Snapshot); err != nil {
+	if _, err := gitIn(o, "read-tree", "-u", "--reset", o.Snapshot); err != nil {
 		return res, fmt.Errorf("apply: read-tree snapshot: %w", err)
 	}
-	if _, err := gitOutput(o.Dir, "reset", "-q"); err != nil {
+	if _, err := gitIn(o, "reset", "-q"); err != nil {
 		return res, fmt.Errorf("apply: unstage: %w", err)
 	}
 	if action == "ff" {
@@ -204,14 +213,14 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	if after.Tree != wantTree {
 		return res, fmt.Errorf("apply: result tree %s does not match the requested snapshot %s", after.Tree, wantTree)
 	}
-	res.HeadAfter = strings.TrimSpace(stringOr(gitOutput(o.Dir, "rev-parse", "HEAD")))
+	res.HeadAfter = strings.TrimSpace(stringOr(gitIn(o, "rev-parse", "HEAD")))
 	res.TreeAfter = after.Tree
 	res.Paths = len(after.Paths)
 	res.Action = action
 
 	// Remember what we applied, so the next sync recognises it as its own work
 	// instead of refusing to overwrite "remote edits".
-	if _, err := gitOutput(o.Dir, "update-ref", "refs/gitp2p/last-sync", o.Snapshot); err != nil {
+	if _, err := gitIn(o, "update-ref", "refs/gitp2p/last-sync", o.Snapshot); err != nil {
 		return res, fmt.Errorf("apply: record last sync: %w", err)
 	}
 	res.Ms = time.Since(start).Milliseconds()
@@ -274,6 +283,15 @@ func treeFiles(dir, rev string) (map[string]struct{}, error) {
 		}
 	}
 	return files, nil
+}
+
+// gitIn runs one git command on the checkout with the request's timeout.
+func gitIn(o ApplyOptions, args ...string) (string, error) {
+	out, err := gitOutputTimeout(o.Dir, o.Timeout, args...)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", strings.Join(args, " "), err)
+	}
+	return out, nil
 }
 
 func isHexSHA(s string) bool {

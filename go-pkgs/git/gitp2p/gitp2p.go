@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	gitops "github.com/xhd2015/gitops/git"
 )
@@ -95,6 +96,29 @@ func divergedCounts(scratch, a, b string) (ahead, behind int) {
 
 func gitOutput(dir string, args ...string) (string, error) {
 	return gitOutputEnv(dir, nil, args...)
+}
+
+// gitOutputTimeout runs git with a deadline, so a stalled command fails instead
+// of blocking the caller forever.
+func gitOutputTimeout(dir string, timeout time.Duration, args ...string) (string, error) {
+	if timeout <= 0 {
+		return gitOutput(dir, args...)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	full := append([]string{"-C", dir}, args...)
+	cmd := exec.CommandContext(ctx, "git", full...)
+	out, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", fmt.Errorf("timed out after %s", timeout)
+		}
+		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
+			return "", fmt.Errorf("%s", firstLine(string(ee.Stderr)))
+		}
+		return "", err
+	}
+	return string(out), nil
 }
 
 // gitOutputEnv runs git with extra environment (the snapshot uses a throwaway

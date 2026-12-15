@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // HTTPOptions configures NewHTTPHandler.
@@ -56,6 +57,21 @@ func NewHTTPHandler(opts HTTPOptions) http.Handler {
 
 type handler struct{ opts HTTPOptions }
 
+// syncLocks serialises syncs per checkout: two concurrent applies would fight
+// over the same index and working tree.
+var syncLocks sync.Map // map[string]*sync.Mutex
+
+// lockCheckout takes the sync lock for dir and returns its release function, or
+// false when another sync is already running there.
+func lockCheckout(dir string) (func(), bool) {
+	value, _ := syncLocks.LoadOrStore(dir, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	if !mu.TryLock() {
+		return nil, false
+	}
+	return mu.Unlock, true
+}
+
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	encoded, kind, ok := splitEndpoint(r.URL.Path)
 	if !ok {
@@ -64,18 +80,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A sync updates the checkout itself, so it needs the working tree, while
-	// the git protocol endpoints need the git directory.
+	// the git protocol endpoints need the git directory. The worktree handlers
+	// resolve the path themselves: they only learn which user to expand "~" for
+	// after reading their request body.
 	if kind == endpointSync || kind == endpointFacts {
-		dir, err := h.resolveWorktree(encoded)
-		if err != nil {
-			writeResolveError(w, err)
-			return
-		}
 		if kind == endpointFacts {
-			h.serveFacts(w, r, dir)
+			h.serveFacts(w, r, encoded)
 			return
 		}
-		h.serveSync(w, r, dir)
+		h.serveSync(w, r, encoded)
 		return
 	}
 
@@ -107,7 +120,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // serveFacts reports the checkout's state. The client sends its own ignore set
 // so the server can merge both sides' rules and answer the effective set both
 // of them must use.
-func (h *handler) serveFacts(w http.ResponseWriter, r *http.Request, dir string) {
+func (h *handler) serveFacts(w http.ResponseWriter, r *http.Request, encoded string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -118,9 +131,9 @@ func (h *handler) serveFacts(w http.ResponseWriter, r *http.Request, dir string)
 		http.Error(w, "invalid facts request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	path, err := ExpandUser(dir, req.User)
+	path, err := h.resolveWorktreeAs(encoded, req.User)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeResolveError(w, err)
 		return
 	}
 	facts, err := ServerFacts(path, req)
@@ -136,7 +149,7 @@ func (h *handler) serveFacts(w http.ResponseWriter, r *http.Request, dir string)
 
 // serveSync accepts a multipart request: a "meta" JSON part describing where to
 // land and one "bundle" part holding the git objects.
-func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, dir string) {
+func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, encoded string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -155,7 +168,7 @@ func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, dir string) 
 	bundlePath := tmp.Name()
 	defer os.Remove(bundlePath)
 
-	opts := ApplyOptions{Dir: dir, BundlePath: bundlePath, MaxBundleBytes: h.opts.MaxBundleBytes}
+	opts := ApplyOptions{BundlePath: bundlePath, MaxBundleBytes: h.opts.MaxBundleBytes}
 	var meta *SyncRequest
 
 	reader, err := r.MultipartReader()
@@ -201,6 +214,18 @@ func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, dir string) 
 		http.Error(w, "missing meta part", http.StatusBadRequest)
 		return
 	}
+	dir, err := h.resolveWorktreeAs(encoded, meta.User)
+	if err != nil {
+		writeResolveError(w, err)
+		return
+	}
+	unlock, acquired := lockCheckout(dir)
+	if !acquired {
+		http.Error(w, "another sync is already running on this checkout", http.StatusConflict)
+		return
+	}
+	defer unlock()
+	opts.Dir = dir
 	opts.Target = strings.TrimSpace(meta.Target)
 	opts.Snapshot = strings.TrimSpace(meta.Snapshot)
 	opts.Ignored = meta.Ignored
@@ -236,10 +261,19 @@ func writeResolveError(w http.ResponseWriter, err error) {
 	http.Error(w, err.Error(), code)
 }
 
-// resolveWorktree validates the encoded path and returns the checkout itself
-// (a sync must update the working tree, not a git directory).
-func (h *handler) resolveWorktree(encoded string) (string, error) {
-	p, err := h.decodePath(encoded)
+// resolveWorktreeAs decodes the path, expands a leading "~" against user's home
+// and validates the result. Expansion happens before validation, because the
+// raw path ("~/src/x") is not absolute yet.
+func (h *handler) resolveWorktreeAs(encoded, user string) (string, error) {
+	raw, err := decodeEncodedPath(encoded)
+	if err != nil {
+		return "", err
+	}
+	expanded, err := ExpandUser(raw, user)
+	if err != nil {
+		return "", fmt.Errorf("%s", err)
+	}
+	p, err := h.validatePath(expanded)
 	if err != nil {
 		return "", err
 	}
@@ -317,9 +351,8 @@ func (h *handler) resolveRepo(encoded string) (string, error) {
 	return "", errNotARepo
 }
 
-// decodePath turns the path segment back into a validated absolute path inside
-// one of the allowed roots.
-func (h *handler) decodePath(encoded string) (string, error) {
+// decodeEncodedPath turns the path segment back into the raw path.
+func decodeEncodedPath(encoded string) (string, error) {
 	if encoded == "" {
 		return "", fmt.Errorf("missing repository in path")
 	}
@@ -331,6 +364,11 @@ func (h *handler) decodePath(encoded string) (string, error) {
 	if p == "" {
 		return "", fmt.Errorf("missing repository in path")
 	}
+	return p, nil
+}
+
+// validatePath cleans an absolute path and checks it is inside an allowed root.
+func (h *handler) validatePath(p string) (string, error) {
 	if !filepath.IsAbs(p) {
 		return "", fmt.Errorf("repository must be an absolute path")
 	}
@@ -339,6 +377,19 @@ func (h *handler) decodePath(encoded string) (string, error) {
 		return "", errOutsideRoots
 	}
 	return p, nil
+}
+
+// decodePath decodes and validates in one step (git protocol endpoints).
+func (h *handler) decodePath(encoded string) (string, error) {
+	raw, err := decodeEncodedPath(encoded)
+	if err != nil {
+		return "", err
+	}
+	expanded, err := ExpandUser(raw, "")
+	if err != nil {
+		return "", fmt.Errorf("%s", err)
+	}
+	return h.validatePath(expanded)
 }
 
 // readGitFile resolves a ".git" file (how a linked worktree points at its git

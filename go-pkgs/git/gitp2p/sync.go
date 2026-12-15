@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -18,6 +19,7 @@ type SyncRequest struct {
 	Paths    int      `json:"paths"`
 	Bytes    int64    `json:"bytes"`
 	Force    bool     `json:"force"`
+	User     string   `json:"user,omitempty"` // expands a leading "~" in Repo
 }
 
 // SyncResponse is the server's report.
@@ -42,6 +44,16 @@ type FactsProvider interface {
 // Uploader ships a bundle to the remote and has it applied there.
 type Uploader interface {
 	UploadSync(ctx context.Context, req SyncRequest, bundle []byte) (SyncResponse, error)
+}
+
+// Conflict is one path where the two checkouts disagree and syncing would lose
+// someone's work. Keeping the paths (not just a count) is what lets a user
+// decide whether to force.
+type Conflict struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"` // both-edited | remote-only-change
+	Local  string `json:"local_blob,omitempty"`
+	Remote string `json:"remote_blob,omitempty"`
 }
 
 // ConflictError means the sync refused to touch the remote because doing so
@@ -88,14 +100,18 @@ type SyncResult struct {
 	EffectiveIgnored []string
 	// LocalIgnored is this machine's own ignore set, for reporting.
 	LocalIgnored []string
-	State        State
-	Ahead        int
-	Behind       int
-	Action       string // "noop", "ff", "files", "ff+files"
-	Bytes        int64
-	Paths        int
-	Noop         bool
-	Applied      *SyncResponse
+	// Conflicts lists the paths that block a sync, when there are any.
+	Conflicts []Conflict
+	// Discards is what a forced sync would drop (also filled for dry runs).
+	Discards []Conflict
+	State    State
+	Ahead    int
+	Behind   int
+	Action   string // "noop", "ff", "files", "ff+files"
+	Bytes    int64
+	Paths    int
+	Noop     bool
+	Applied  *SyncResponse
 }
 
 // Sync makes the remote checkout match this machine's, transferring only what
@@ -200,6 +216,11 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	}
 
 	// ---- layer 2: files ---------------------------------------------------
+	conflicts := classifyPaths(local, remote)
+	res.Conflicts = conflicts
+	if o.Force {
+		res.Discards = conflicts
+	}
 	filesDiffer := local.Tree != remote.Tree
 	if filesDiffer {
 		// Overwriting is only safe when the remote's working tree is either
@@ -210,7 +231,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		if !remoteUntouched && !remoteIsOurs && !o.Force {
 			return res, &ConflictError{
 				Reason: fmt.Sprintf("remote has %d uncommitted path(s) this machine never pushed", remote.Dirty),
-				Detail: []string{"these edits exist only on the remote; sync will not overwrite them"},
+				Detail: conflictDetail(conflicts),
 			}
 		}
 	}
@@ -286,12 +307,59 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		Paths:    local.Dirty,
 		Bytes:    res.Bytes,
 		Force:    o.Force,
+		User:     o.User,
 	}, bundle)
 	if err != nil {
 		return res, err
 	}
 	res.Applied = &applied
 	return res, nil
+}
+
+// classifyPaths compares the two snapshots path by path and returns the ones a
+// sync would resolve by discarding this machine's or the server's version.
+func classifyPaths(local Snapshot, remote Facts) []Conflict {
+	localByPath := make(map[string]Change, len(local.Paths))
+	for _, c := range local.Paths {
+		localByPath[c.Path] = c
+	}
+	var conflicts []Conflict
+	for _, rc := range remote.Changes {
+		lc, localChanged := localByPath[rc.Path]
+		if localChanged && lc.Blob == rc.Blob {
+			continue // both sides converge on the same content
+		}
+		if localChanged {
+			conflicts = append(conflicts, Conflict{
+				Path: rc.Path, Reason: "both-edited", Local: lc.Blob, Remote: rc.Blob,
+			})
+			continue
+		}
+		conflicts = append(conflicts, Conflict{
+			Path: rc.Path, Reason: "remote-only-change", Remote: rc.Blob,
+		})
+	}
+	sort.Slice(conflicts, func(i, j int) bool { return conflicts[i].Path < conflicts[j].Path })
+	return conflicts
+}
+
+// conflictDetail renders up to 10 conflicting paths for an error message.
+func conflictDetail(conflicts []Conflict) []string {
+	if len(conflicts) == 0 {
+		return []string{"these edits exist only on the remote; sync will not overwrite them"}
+	}
+	var paths []string
+	for i, c := range conflicts {
+		if i == 10 {
+			paths = append(paths, fmt.Sprintf("+%d more", len(conflicts)-10))
+			break
+		}
+		paths = append(paths, fmt.Sprintf("%s (%s)", c.Path, c.Reason))
+	}
+	return []string{
+		"paths: " + strings.Join(paths, ", "),
+		"run with --force-match-local to replace them (the server keeps a backup)",
+	}
 }
 
 // snapshotCommit writes the local working tree as a commit parented on HEAD, so

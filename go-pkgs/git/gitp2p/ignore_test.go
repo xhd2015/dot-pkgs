@@ -328,3 +328,89 @@ func TestNestedRepositoryUnderExcludedDirIsDropped(t *testing.T) {
 		}
 	}
 }
+
+// TestConflictNamesPaths is the point of classifying paths: a refusal must say
+// what it would lose, not just how many paths there are.
+func TestConflictNamesPaths(t *testing.T) {
+	local, remote := pair(t)
+	// Both sides edit the same file differently, and the remote also has a file
+	// this machine never had.
+	writeFile(t, local, "mod.txt", "local\n")
+	writeFile(t, remote, "mod.txt", "remote\n")
+	writeFile(t, remote, "remote-only.txt", "pod\n")
+
+	up := &dirUploader{dir: remote}
+	_, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err == nil {
+		t.Fatal("expected a conflict")
+	}
+	ce, ok := err.(*ConflictError)
+	if !ok {
+		t.Fatalf("error = %T %v", err, err)
+	}
+	detail := strings.Join(ce.Detail, " | ")
+	for _, want := range []string{"mod.txt", "remote-only.txt"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("conflict detail %q is missing %s", detail, want)
+		}
+	}
+	if !strings.Contains(detail, "both-edited") || !strings.Contains(detail, "remote-only-change") {
+		t.Fatalf("detail does not classify the paths: %q", detail)
+	}
+	if up.calls != 0 {
+		t.Fatal("nothing may be uploaded on a conflict")
+	}
+}
+
+// TestForcePreviewListsDiscards: a dry run with force says what it would drop,
+// before anything is touched.
+func TestForcePreviewListsDiscards(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "mod.txt", "local\n")
+	writeFile(t, remote, "mod.txt", "remote\n")
+	writeFile(t, remote, "remote-only.txt", "pod\n")
+	before := statusPorcelain(t, remote)
+
+	up := &dirUploader{dir: remote}
+	opts := forceOpts(local, remote, up)
+	opts.DryRun = true
+	res, err := Sync(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("forced dry run: %v", err)
+	}
+	if up.calls != 0 {
+		t.Fatal("dry run must not upload")
+	}
+	if len(res.Discards) != 2 {
+		t.Fatalf("discards = %+v, want mod.txt and remote-only.txt", res.Discards)
+	}
+	paths := []string{res.Discards[0].Path, res.Discards[1].Path}
+	for _, want := range []string{"mod.txt", "remote-only.txt"} {
+		if !contains(paths, want) {
+			t.Fatalf("discards %v missing %s", paths, want)
+		}
+	}
+	if got := statusPorcelain(t, remote); got != before {
+		t.Fatalf("dry run changed the remote: %q -> %q", before, got)
+	}
+}
+
+// TestConflictAbsentWhenPathsConverge: the same edit on both sides is not a
+// conflict.
+func TestConflictAbsentWhenPathsConverge(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "mod.txt", "same\n")
+	writeFile(t, remote, "mod.txt", "same\n")
+
+	up := &dirUploader{dir: remote}
+	res, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(res.Conflicts) != 0 {
+		t.Fatalf("converged paths reported as conflicts: %+v", res.Conflicts)
+	}
+	if !res.Noop {
+		t.Fatalf("action = %q, want noop", res.Action)
+	}
+}
