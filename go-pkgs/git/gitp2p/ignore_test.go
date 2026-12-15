@@ -1147,3 +1147,26 @@ func (n *nestTestInitializer) PushCache(ctx context.Context, cache string, bundl
 func (n *nestTestInitializer) InitWorktree(ctx context.Context, req InitRequest) (InitResult, error) {
 	return EnsureWorktree(n.source, req)
 }
+
+// TestRecoverNestedPrunesTheTemporaryRegistration: a leftover ".gitp2p-new-*"
+// directory is removed and its worktree registration pruned, so the cache does
+// not keep listing a checkout that no longer exists.
+func TestRecoverNestedPrunesTheTemporaryRegistration(t *testing.T) {
+	parentCache := initBareCacheWithCommit(t)
+	target := filepath.Join(t.TempDir(), "ws")
+	head := strings.TrimSpace(gitT(t, parentCache, "rev-parse", "master"))
+	tmpNew := filepath.Join(filepath.Dir(target), nestNewPrefix+"cafe1234")
+	if _, err := EnsureWorktree(parentCache, InitRequest{Cache: parentCache, Commit: head, Target: tmpNew}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := EnsureWorktree(parentCache, InitRequest{Cache: parentCache, Commit: head, Target: target}); err != nil {
+		t.Fatalf("ensure target: %v", err)
+	}
+	if _, err := os.Stat(tmpNew); !os.IsNotExist(err) {
+		t.Fatalf("the leftover temporary checkout survived: %v", err)
+	}
+	if list := gitT(t, parentCache, "worktree", "list"); strings.Contains(list, nestNewPrefix) {
+		t.Fatalf("a stale temporary worktree is still registered:\n%s", list)
+	}
+}

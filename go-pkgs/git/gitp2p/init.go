@@ -416,8 +416,12 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 		return res, fmt.Errorf("gitp2p: commit %s is not in the cache %s", short(req.Commit), cacheDir)
 	}
 
-	// Finish any interrupted nesting before looking at the target.
-	RecoverNested(req.Target)
+	// Finish any interrupted nesting before looking at the target, and drop the
+	// stale registration of a temporary checkout it may have left behind.
+	if restored := RecoverNested(req.Target); true {
+		_ = restored
+		_, _ = gitOutput(cacheDir, "worktree", "prune")
+	}
 
 	if _, err := os.Stat(req.Target); err == nil {
 		entries, readErr := os.ReadDir(req.Target)
