@@ -228,7 +228,13 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	// worktree of the cached repository for this origin.
 	if state := remote.State; state != "" && state != StatePathRepo {
 		if state == StatePathNotEmpty {
-			return res, fmt.Errorf("gitp2p sync: %s exists and is not a git checkout", remote.Path)
+			return res, &ConflictError{
+				Reason: fmt.Sprintf("remote path is not a git checkout: %s", remote.Path),
+				Detail: []string{
+					"something else already lives there (a parent directory of another worktree, for instance)",
+					"pick another target with --remote <path>",
+				},
+			}
 		}
 		if !o.Force {
 			return res, &ConflictError{
