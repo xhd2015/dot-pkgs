@@ -19,9 +19,9 @@ type ApplyOptions struct {
 	Target string
 	// Snapshot is a commit whose tree is the client's working tree.
 	Snapshot string
-	// Excludes must match the client's, so both sides compute the same
-	// snapshot tree.
-	Excludes []string
+	// Ignored is the effective exclusion set both sides used; the server must
+	// apply exactly the same list or its snapshot would not match the client's.
+	Ignored []string
 	// MaxBundleBytes caps the payload (0 means no limit; the handler enforces
 	// its own limit while reading the body).
 	MaxBundleBytes int64
@@ -82,11 +82,11 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	// --- safety gate: only overwrite what we are allowed to overwrite -------
 	// HEAD with the same excludes applied: comparing an unfiltered HEAD tree
 	// with a filtered snapshot would call every checkout "modified".
-	headTreeVal, err := SnapshotTree(o.Dir, "HEAD", excludesOrDefault(o.Excludes))
+	headTreeVal, err := SnapshotTree(o.Dir, "HEAD", o.Ignored)
 	if err != nil {
 		return res, fmt.Errorf("apply: read HEAD tree: %w", err)
 	}
-	current, err := TakeSnapshot(o.Dir, SnapshotOptions{Excludes: excludesOrDefault(o.Excludes)})
+	current, err := TakeSnapshot(o.Dir, SnapshotOptions{Excludes: o.Ignored, IncludeIgnored: o.Force})
 	if err != nil {
 		return res, err
 	}
@@ -126,13 +126,11 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		for _, c := range current.Paths {
 			res.Discarded.Paths = append(res.Discarded.Paths, c.Path)
 		}
-		if out, err := gitOutput(o.Dir, "clean", "-nd"); err == nil {
-			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-				line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "Would remove "))
-				if line != "" {
-					res.Discarded.Files = append(res.Discarded.Files, line)
-				}
-			}
+		// Files that only exist here: anything untracked the client's rules do
+		// not exclude. Ignored files count, because a forced sync replaces this
+		// checkout's ignore rules with the client's.
+		if extra, extraErr := forceRemovals(o.Dir, o.Ignored); extraErr == nil {
+			res.Discarded.Files = extra
 		}
 		if !o.NoBackup {
 			backup, backupErr := CreateBackup(o.Dir)
@@ -160,12 +158,18 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	}
 
 	if o.Force {
-		// Untracked files that only exist on the remote would keep the two
-		// checkouts different. This has to happen before the snapshot is
-		// applied: afterwards the client's own new files are untracked too and
-		// clean would delete them.
-		if _, err := gitOutput(o.Dir, "clean", "-fdq"); err != nil {
-			return res, fmt.Errorf("apply: clean untracked: %w", err)
+		// Files that only exist on the remote would keep the two checkouts
+		// different. This has to happen before the snapshot is applied: after
+		// read-tree the client's own new files are untracked too.
+		extra, extraErr := forceRemovals(o.Dir, o.Ignored)
+		if extraErr != nil {
+			return res, extraErr
+		}
+		for _, p := range extra {
+			full := filepath.Join(o.Dir, filepath.FromSlash(p))
+			if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+				return res, fmt.Errorf("apply: remove %s: %w", p, err)
+			}
 		}
 	}
 
@@ -189,7 +193,7 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		return res, err
 	}
 
-	after, err := TakeSnapshot(o.Dir, SnapshotOptions{Excludes: excludesOrDefault(o.Excludes)})
+	after, err := TakeSnapshot(o.Dir, SnapshotOptions{Excludes: o.Ignored, IncludeIgnored: o.Force})
 	if err != nil {
 		return res, err
 	}
@@ -212,6 +216,17 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	}
 	res.Ms = time.Since(start).Milliseconds()
 	return res, nil
+}
+
+// forceRemovals lists the untracked paths a forced sync must delete: everything
+// the client's exclusion set does not cover. Ignored files are included, since
+// under force the client's ignore rules replace this checkout's.
+func forceRemovals(dir string, ignored []string) ([]string, error) {
+	untracked, err := untrackedPaths(dir)
+	if err != nil {
+		return nil, err
+	}
+	return filterNotIn(untracked, normalizeExcludes(ignored)), nil
 }
 
 // dropStaleSnapshotFiles removes paths that the previous sync created and the new

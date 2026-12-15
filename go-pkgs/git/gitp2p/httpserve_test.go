@@ -1,7 +1,10 @@
 package gitp2p
 
 import (
+	"bytes"
+	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -155,11 +158,32 @@ func syncRequest(t *testing.T, source, remote string) (body []byte, target, snap
 	return body, target, snapshot
 }
 
-func postSync(t *testing.T, srvURL, repo string, body []byte, target, snapshot string) (*http.Response, string) {
+// postSync sends the multipart request a real client sends: a meta part with the
+// landing instructions, and the bundle itself.
+func postSync(t *testing.T, srvURL, repo string, body []byte, req SyncRequest) (*http.Response, string) {
 	t.Helper()
-	u := srvURL + "/" + EncodeRepo(repo) + "/sync?target=" + target + "&snapshot=" + snapshot +
-		"&exclude=.build/&exclude=artifacts/"
-	resp, err := http.Post(u, "application/x-git-bundle", strings.NewReader(string(body)))
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	metaPart, err := mw.CreateFormField("meta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewEncoder(metaPart).Encode(req); err != nil {
+		t.Fatal(err)
+	}
+	bundlePart, err := mw.CreateFormFile("bundle", "sync.bundle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bundlePart.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	u := srvURL + "/" + EncodeRepo(repo) + "/sync"
+	resp, err := http.Post(u, mw.FormDataContentType(), &buf)
 	if err != nil {
 		t.Fatalf("post sync: %v", err)
 	}
@@ -187,14 +211,15 @@ func TestSyncRouteAppliesBundle(t *testing.T) {
 
 	body, target, snapshot := syncRequest(t, local, remote)
 	srv := newHandler(t, t.TempDir(), filepath.Dir(remote))
-	resp, out := postSync(t, srv.URL, remote, body, target, snapshot)
+	req := SyncRequest{Repo: remote, Target: target, Snapshot: snapshot, Ignored: DefaultExcludes()}
+	resp, out := postSync(t, srv.URL, remote, body, req)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d body = %s", resp.StatusCode, out)
 	}
 	if got, want := statusPorcelain(t, remote), statusPorcelain(t, local); got != want {
 		t.Fatalf("remote status:\n%s\nwant:\n%s", got, want)
 	}
-	if got, want := probeDir(t, remote, nil).Tree, probeDir(t, local, nil).Tree; got != want {
+	if got, want := probeDir(t, remote, FactsRequest{}).Tree, probeDir(t, local, FactsRequest{}).Tree; got != want {
 		t.Fatalf("tree mismatch after sync: %s vs %s", got, want)
 	}
 
@@ -202,7 +227,8 @@ func TestSyncRouteAppliesBundle(t *testing.T) {
 	writeFile(t, remote, "mod.txt", "hand edited\n")
 	writeFile(t, local, "mod.txt", "changed again\n")
 	body, target, snapshot = syncRequest(t, local, remote)
-	resp2, out2 := postSync(t, srv.URL, remote, body, target, snapshot)
+	req = SyncRequest{Repo: remote, Target: target, Snapshot: snapshot, Ignored: DefaultExcludes()}
+	resp2, out2 := postSync(t, srv.URL, remote, body, req)
 	if resp2.StatusCode != http.StatusConflict {
 		t.Fatalf("status = %d body = %s, want 409", resp2.StatusCode, out2)
 	}

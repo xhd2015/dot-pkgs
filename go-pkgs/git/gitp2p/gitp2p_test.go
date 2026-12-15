@@ -1,10 +1,7 @@
 package gitp2p
 
 import (
-	"context"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -39,45 +36,6 @@ func commit(t *testing.T, dir, msg string) string {
 	t.Helper()
 	gitT(t, dir, "commit", "-q", "--allow-empty", "-m", msg)
 	return gitT(t, dir, "rev-parse", "HEAD")
-}
-
-func TestProbeLocalCountsDirty(t *testing.T) {
-	dir := initRepo(t)
-	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("x"), 0o600)
-	os.WriteFile(filepath.Join(dir, "b.txt"), []byte("y"), 0o600)
-
-	f, err := ProbeLocal(dir)
-	if err != nil {
-		t.Fatalf("ProbeLocal: %v", err)
-	}
-	if f.Head == "" || f.Branch == "" {
-		t.Fatalf("missing head/branch: %+v", f)
-	}
-	if f.Dirty != 2 {
-		t.Fatalf("dirty = %d want 2", f.Dirty)
-	}
-
-	if _, err := ProbeLocal(t.TempDir()); err == nil {
-		t.Fatal("ProbeLocal accepted a non-repo directory")
-	}
-}
-
-func TestParseRemoteFacts(t *testing.T) {
-	out := "head=abc123\r\nbranch=master\r\nporcelain_begin\r\n M a\r\n?? b\r\nporcelain_end\r\n"
-	f, err := ParseRemoteFacts("/x", out)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if f.Head != "abc123" || f.Branch != "master" || f.Dirty != 2 {
-		t.Fatalf("facts = %+v", f)
-	}
-	if _, err := ParseRemoteFacts("/x", "porcelain_begin\nporcelain_end\n"); err == nil {
-		t.Fatal("expected an error when HEAD is missing")
-	}
-	// A failing probe (exit 30) prints shell noise but no head= line.
-	if _, err := ParseRemoteFacts("/x", ""); err == nil {
-		t.Fatal("expected an error for empty output")
-	}
 }
 
 func TestClassifyAllRelations(t *testing.T) {
@@ -139,60 +97,5 @@ func TestClassifyDiverged(t *testing.T) {
 	}
 	if state != StateDiverged || ahead != 1 || behind != 1 {
 		t.Fatalf("got %s ahead=%d behind=%d, want diverged 1 1", state, ahead, behind)
-	}
-}
-
-// fakeRunner serves the remote probe locally so Status can be tested without a
-// network or a server.
-type fakeRunner struct {
-	dir string
-}
-
-func (f fakeRunner) Output(ctx context.Context, script string) (string, error) {
-	cmd := exec.Command("sh", "-c", script)
-	cmd.Dir = "/"
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return string(out), err
-	}
-	return string(out), nil
-}
-
-func TestStatusIdenticalNeedsNoFetch(t *testing.T) {
-	dir := initRepo(t)
-	res, err := Status(context.Background(), Options{
-		Local:  dir,
-		Remote: dir, // same checkout on "both" sides
-		Runner: fakeRunner{dir: dir},
-	})
-	if err != nil {
-		t.Fatalf("Status: %v", err)
-	}
-	if res.State != StateIdentical || res.Fetched {
-		t.Fatalf("got %+v, want identical without fetch", res)
-	}
-}
-
-func TestStatusWithoutFetcherIsUnknown(t *testing.T) {
-	dir := initRepo(t)
-	commit(t, dir, "second")
-
-	res, err := Status(context.Background(), Options{Local: dir, Remote: dir, Runner: fakeRunner{dir: dir}})
-	if err != nil {
-		t.Fatalf("Status: %v", err)
-	}
-	// The same path on both sides reports the same HEAD, so this stays
-	// identical; the unknown path is covered by Classify.
-	if res.State != StateIdentical {
-		t.Fatalf("got %s want identical", res.State)
-	}
-}
-
-func TestStatusRejectsMissingOptions(t *testing.T) {
-	if _, err := Status(context.Background(), Options{Local: "x"}); err == nil {
-		t.Fatal("expected an error without Remote")
-	}
-	if _, err := Status(context.Background(), Options{Local: "x", Remote: "y"}); err == nil {
-		t.Fatal("expected an error without Runner")
 	}
 }

@@ -34,7 +34,9 @@ type Backup struct {
 // build output the sync itself would never carry.
 func CreateBackup(dir string) (Backup, error) {
 	var b Backup
-	full := SnapshotOptions{Excludes: []string{}}
+	// Everything, including build output the sync would normally skip: a forced
+	// sync may delete exactly those files, so the backup must hold them.
+	full := SnapshotOptions{Excludes: []string{}, IncludeIgnored: true}
 	snap, err := TakeSnapshot(dir, full)
 	if err != nil {
 		return b, err

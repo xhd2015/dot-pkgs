@@ -35,11 +35,18 @@ func DefaultExcludes() []string {
 	return []string{".build/", "artifacts/", "node_modules/", "dist/"}
 }
 
-// SnapshotOptions configures TakeSnapshot. A nil Excludes means DefaultExcludes;
-// an empty, non-nil slice means "exclude nothing".
+// SnapshotOptions configures TakeSnapshot.
+//
+// Excludes holds the exclusion entries: paths or directory prefixes, normally
+// the effective ignore set (see EffectiveIgnored) plus DefaultExcludes. A nil
+// slice means DefaultExcludes; an empty, non-nil slice means "exclude nothing".
+//
+// IncludeIgnored stages files this checkout ignores. It is set for a forced
+// sync, where the client's rules replace the local ones.
 type SnapshotOptions struct {
-	Excludes []string
-	MaxPaths int
+	Excludes       []string
+	IncludeIgnored bool
+	MaxPaths       int
 }
 
 func (o SnapshotOptions) excludes() []string {
@@ -68,14 +75,14 @@ func TakeSnapshot(dir string, o SnapshotOptions) (Snapshot, error) {
 	defer os.Remove(idxPath)
 	env := map[string]string{"GIT_INDEX_FILE": idxPath}
 
-	// Which paths to leave out: only the *untracked* ones under the excluded
-	// directories. A committed file inside artifacts/ is real content and must
-	// travel with the snapshot.
-	drop, err := untrackedUnder(dir, o.excludes())
+	// Which paths to leave out: only the *untracked* ones covered by an
+	// exclusion entry. A committed file inside artifacts/ is real content and
+	// must travel with the snapshot.
+	drop, err := dropPaths(dir, o.excludes())
 	if err != nil {
 		return s, err
 	}
-	tree, err := filteredTree(dir, env, "HEAD", drop, true)
+	tree, err := filteredTree(dir, env, "HEAD", drop, true, o.IncludeIgnored)
 	if err != nil {
 		return s, err
 	}
@@ -97,15 +104,25 @@ func SnapshotTree(dir, rev string, _ []string) (string, error) {
 	return headTree(dir, rev)
 }
 
-// untrackedUnder lists the files that are untracked in the working tree and
-// fall under one of the patterns. Only these are excluded from a snapshot.
-func untrackedUnder(dir string, patterns []string) ([]string, error) {
-	patterns = normalizeExcludes(patterns)
-	if len(patterns) == 0 {
+// dropPaths lists the untracked paths covered by the exclusion entries. Only
+// untracked paths are dropped: committed files are content even when they live
+// under an excluded directory.
+func dropPaths(dir string, entries []string) ([]string, error) {
+	entries = normalizeExcludes(entries)
+	if len(entries) == 0 {
 		return nil, nil
 	}
-	args := append([]string{"ls-files", "-z", "--others", "--exclude-standard", "--"}, patterns...)
-	out, err := gitOutput(dir, args...)
+	untracked, err := untrackedPaths(dir)
+	if err != nil {
+		return nil, err
+	}
+	return filterIn(untracked, entries), nil
+}
+
+// untrackedPaths lists every untracked path, ignored ones included: whether an
+// ignored file takes part is decided by the exclusion set, not by this checkout.
+func untrackedPaths(dir string) ([]string, error) {
+	out, err := gitOutput(dir, "ls-files", "-z", "--others")
 	if err != nil {
 		return nil, fmt.Errorf("gitp2p: list untracked: %w", err)
 	}
@@ -120,12 +137,16 @@ func untrackedUnder(dir string, patterns []string) ([]string, error) {
 
 // filteredTree stages rev (and optionally the working tree), removes the given
 // paths from the index and returns the resulting tree id.
-func filteredTree(dir string, env map[string]string, rev string, drop []string, withWorktree bool) (string, error) {
+func filteredTree(dir string, env map[string]string, rev string, drop []string, withWorktree, includeIgnored bool) (string, error) {
 	if _, err := gitOutputEnv(dir, env, "read-tree", rev); err != nil {
 		return "", fmt.Errorf("gitp2p: read-tree %s: %w", rev, err)
 	}
 	if withWorktree {
-		if _, err := gitOutputEnv(dir, env, "add", "-A"); err != nil {
+		args := []string{"add", "-A"}
+		if includeIgnored {
+			args = append(args, "--force")
+		}
+		if _, err := gitOutputEnv(dir, env, args...); err != nil {
 			return "", fmt.Errorf("gitp2p: stage worktree: %w", err)
 		}
 	}

@@ -8,16 +8,16 @@ import (
 	"strings"
 )
 
-// SyncRequest is what the client asks the server to apply. It travels in the
-// query string of POST /api/gitp2p/{repo}/sync while the bundle is the body.
+// SyncRequest is what the client asks the server to apply. It travels as the
+// "meta" part of the multipart POST /api/gitp2p/{repo}/sync, next to the bundle.
 type SyncRequest struct {
-	Repo     string
-	Target   string // local HEAD: where the remote pointer should end up
-	Snapshot string // snapshot commit: the content the remote working tree gets
-	Excludes []string
-	Paths    int
-	Bytes    int64
-	Force    bool
+	Repo     string   `json:"repo"`
+	Target   string   `json:"target"`   // local HEAD: where the remote pointer should end up
+	Snapshot string   `json:"snapshot"` // snapshot commit: content the remote working tree gets
+	Ignored  []string `json:"ignored"`  // effective exclusion set both sides used
+	Paths    int      `json:"paths"`
+	Bytes    int64    `json:"bytes"`
+	Force    bool     `json:"force"`
 }
 
 // SyncResponse is the server's report.
@@ -33,10 +33,10 @@ type SyncResponse struct {
 	Discarded  *Discarded `json:"discarded,omitempty"`
 }
 
-// RemoteProber reports the remote checkout's state over the caller's transport
-// (in practice one exec call on the remote host).
-type RemoteProber interface {
-	Probe(ctx context.Context, remotePath string, excludes []string) (Facts, error)
+// FactsProvider reports the remote checkout's state over the caller's transport
+// (in practice the agent's /facts endpoint).
+type FactsProvider interface {
+	Facts(ctx context.Context, remotePath string, req FactsRequest) (Facts, error)
 }
 
 // Uploader ships a bundle to the remote and has it applied there.
@@ -65,6 +65,7 @@ func (e *ConflictError) Error() string {
 type SyncOptions struct {
 	Local  string
 	Remote string
+	User   string
 
 	Excludes []string
 	DryRun   bool
@@ -72,23 +73,29 @@ type SyncOptions struct {
 	MaxBytes int64
 	MaxPaths int
 	TempDir  string
-	Prober   RemoteProber
+	Facts    FactsProvider
 	Fetcher  Fetcher
 	Uploader Uploader
 }
 
 // SyncResult describes what Sync did (or would do, in dry-run mode).
 type SyncResult struct {
-	Local   Snapshot
-	Remote  Facts
-	State   State
-	Ahead   int
-	Behind  int
-	Action  string // "noop", "ff", "files", "ff+files"
-	Bytes   int64
-	Paths   int
-	Noop    bool
-	Applied *SyncResponse
+	Local  Snapshot
+	Remote Facts
+	// Mode is the ignore mode that applied ("union" or "local").
+	Mode IgnoreMode
+	// EffectiveIgnored is the exclusion set both sides used.
+	EffectiveIgnored []string
+	// LocalIgnored is this machine's own ignore set, for reporting.
+	LocalIgnored []string
+	State        State
+	Ahead        int
+	Behind       int
+	Action       string // "noop", "ff", "files", "ff+files"
+	Bytes        int64
+	Paths        int
+	Noop         bool
+	Applied      *SyncResponse
 }
 
 // Sync makes the remote checkout match this machine's, transferring only what
@@ -100,25 +107,50 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	if strings.TrimSpace(o.Local) == "" || strings.TrimSpace(o.Remote) == "" {
 		return res, fmt.Errorf("gitp2p sync: Local and Remote are required")
 	}
-	if o.Prober == nil || o.Uploader == nil {
-		return res, fmt.Errorf("gitp2p sync: Prober and Uploader are required")
+	if o.Facts == nil || o.Uploader == nil {
+		return res, fmt.Errorf("gitp2p sync: Facts and Uploader are required")
 	}
-	excludes := normalizeExcludes(o.Excludes)
+	explicit := normalizeExcludes(o.Excludes)
 	if o.Excludes == nil {
-		excludes = normalizeExcludes(DefaultExcludes())
+		explicit = normalizeExcludes(DefaultExcludes())
 	}
 
-	local, err := TakeSnapshot(o.Local, SnapshotOptions{Excludes: excludesOrDefault(o.Excludes), MaxPaths: o.MaxPaths})
+	// Which ignore rules apply: both sides' by default, only ours when forced.
+	mode := IgnoreUnion
+	if o.Force {
+		mode = IgnoreLocal
+	}
+	localIgnored, err := Ignored(o.Local)
 	if err != nil {
 		return res, err
 	}
-	res.Local = local
 
-	remote, err := o.Prober.Probe(ctx, o.Remote, excludes)
+	// The server merges its own ignore set with ours and answers the effective
+	// set; both sides then take their snapshot with exactly that set, which is
+	// what keeps the two trees comparable.
+	remote, err := o.Facts.Facts(ctx, o.Remote, FactsRequest{
+		Ignored:  localIgnored,
+		Mode:     mode,
+		Excludes: explicit,
+		User:     o.User,
+	})
 	if err != nil {
 		return res, err
 	}
 	res.Remote = remote
+	res.Mode = mode
+	res.LocalIgnored = localIgnored
+	res.EffectiveIgnored = remote.EffectiveIgnored
+
+	local, err := TakeSnapshot(o.Local, SnapshotOptions{
+		Excludes:       remote.EffectiveIgnored,
+		IncludeIgnored: o.Force,
+		MaxPaths:       o.MaxPaths,
+	})
+	if err != nil {
+		return res, err
+	}
+	res.Local = local
 
 	// ---- layer 1: history -------------------------------------------------
 	scratch, cleanup, err := scratchRepo(o.TempDir)
@@ -250,7 +282,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		Repo:     o.Remote,
 		Target:   local.Head,
 		Snapshot: snapCommit,
-		Excludes: excludes,
+		Ignored:  res.EffectiveIgnored,
 		Paths:    local.Dirty,
 		Bytes:    res.Bytes,
 		Force:    o.Force,
@@ -271,11 +303,4 @@ func snapshotCommit(localDir string, s Snapshot) (string, error) {
 		return "", fmt.Errorf("gitp2p sync: snapshot commit: %w", err)
 	}
 	return strings.TrimSpace(out), nil
-}
-
-func excludesOrDefault(excludes []string) []string {
-	if excludes == nil {
-		return DefaultExcludes()
-	}
-	return excludes
 }

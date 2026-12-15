@@ -1,0 +1,128 @@
+package gitp2p
+
+import (
+	"fmt"
+	"os"
+	userpkg "os/user"
+	"strings"
+)
+
+// FactsRequest is what a client sends when it asks a checkout for its state.
+//
+// Ignored is the client's own ignore set, which the server needs to build the
+// effective set (see EffectiveIgnored); Mode decides whether the server's rules
+// also count; Excludes carries the explicit list (defaults plus --exclude).
+type FactsRequest struct {
+	// Ignored lists the client's ignored paths.
+	Ignored []string `json:"ignored,omitempty"`
+	// Mode is "union" (both sides' rules) or "local" (client's rules only).
+	Mode IgnoreMode `json:"mode,omitempty"`
+	// Excludes are the explicit exclusion entries.
+	Excludes []string `json:"excludes,omitempty"`
+	// User, when set, expands a leading "~" in the repository path to that
+	// user's home directory.
+	User string `json:"user,omitempty"`
+}
+
+// Facts is one checkout's state, as reported by either side.
+type Facts struct {
+	Path   string `json:"path"`
+	Head   string `json:"head"`
+	Branch string `json:"branch"`
+
+	// HeadTree is HEAD's tree id.
+	HeadTree string `json:"head_tree,omitempty"`
+	// Tree is the working-tree snapshot tree (see Snapshot).
+	Tree string `json:"tree,omitempty"`
+	// LastSyncTree is the tree of the last snapshot a sync applied here.
+	LastSyncTree string `json:"last_sync_tree,omitempty"`
+	// Dirty counts the paths a sync would look at.
+	Dirty int `json:"dirty"`
+	// Changes lists those paths.
+	Changes []Change `json:"changes,omitempty"`
+	// Ignored is this checkout's own ignore set.
+	Ignored []string `json:"ignored,omitempty"`
+	// EffectiveIgnored is the exclusion set both sides must use; the server
+	// computes it and the client mirrors it, so the two trees stay comparable.
+	EffectiveIgnored []string `json:"effective_ignored,omitempty"`
+}
+
+// LocalFacts reports the client-side checkout. excluded is the effective
+// exclusion set, includeIgnored mirrors the sync mode (true when forced).
+func LocalFacts(dir string, excluded []string, includeIgnored bool) (Facts, error) {
+	snap, err := TakeSnapshot(dir, SnapshotOptions{Excludes: excluded, IncludeIgnored: includeIgnored})
+	if err != nil {
+		return Facts{}, err
+	}
+	f := Facts{Path: dir, Head: snap.Head, Tree: snap.Tree, Dirty: snap.Dirty, Changes: snap.Paths}
+	if out, err := gitOutput(dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		f.Branch = strings.TrimSpace(out)
+	}
+	if v, err := headTree(dir, "HEAD"); err == nil {
+		f.HeadTree = v
+	}
+	return f, nil
+}
+
+// ServerFacts computes one checkout's state from an incoming request: it merges
+// its own ignore set with the client's according to the requested mode, takes
+// the snapshot with that exact set and reports everything the client needs.
+func ServerFacts(dir string, req FactsRequest) (Facts, error) {
+	ignored, err := Ignored(dir)
+	if err != nil {
+		return Facts{}, err
+	}
+	explicit := req.Excludes
+	if explicit == nil {
+		// A caller that sends nothing still gets the built-in exclusions.
+		explicit = DefaultExcludes()
+	}
+	excluded := EffectiveIgnored(req.Mode, req.Ignored, ignored, explicit)
+	includeIgnored := req.Mode == IgnoreLocal
+	facts, err := LocalFacts(dir, excluded, includeIgnored)
+	if err != nil {
+		return Facts{}, err
+	}
+	facts.Ignored = ignored
+	facts.EffectiveIgnored = excluded
+	if out, err := gitOutput(dir, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync^{tree}"); err == nil {
+		facts.LastSyncTree = strings.TrimSpace(out)
+	}
+	return facts, nil
+}
+
+// ExpandUser resolves a leading "~" in path against user's home directory. An
+// empty user (or a failed lookup) falls back to the process home.
+func ExpandUser(path, user string) (string, error) {
+	if !strings.HasPrefix(path, "~") {
+		return path, nil
+	}
+	home, err := homeDir(user)
+	if err != nil {
+		return "", err
+	}
+	rest := strings.TrimPrefix(path, "~")
+	if rest != "" && !strings.HasPrefix(rest, "/") {
+		return "", fmt.Errorf("%q is not a valid home-relative path", path)
+	}
+	return home + rest, nil
+}
+
+func homeDir(user string) (string, error) {
+	if user == "" {
+		return os.UserHomeDir()
+	}
+	if h, err := lookupUserHome(user); err == nil {
+		return h, nil
+	}
+	return "", fmt.Errorf("unknown user %q", user)
+}
+
+// lookupUserHome resolves a system user's home directory.
+func lookupUserHome(user string) (string, error) {
+	u, err := userpkg.Lookup(user)
+	if err != nil {
+		return "", err
+	}
+	return u.HomeDir, nil
+}

@@ -65,10 +65,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// A sync updates the checkout itself, so it needs the working tree, while
 	// the git protocol endpoints need the git directory.
-	if kind == endpointSync {
+	if kind == endpointSync || kind == endpointFacts {
 		dir, err := h.resolveWorktree(encoded)
 		if err != nil {
 			writeResolveError(w, err)
+			return
+		}
+		if kind == endpointFacts {
+			h.serveFacts(w, r, dir)
 			return
 		}
 		h.serveSync(w, r, dir)
@@ -100,26 +104,46 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.run(w, gitDir, false, r.Body)
 }
 
-// serveSync accepts a git bundle in the request body and applies it to the
-// checkout. The query carries where to land: target (commit), snapshot (the
-// client's working-tree commit) and the excludes both sides must agree on.
+// serveFacts reports the checkout's state. The client sends its own ignore set
+// so the server can merge both sides' rules and answer the effective set both
+// of them must use.
+func (h *handler) serveFacts(w http.ResponseWriter, r *http.Request, dir string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req FactsRequest
+	body := io.LimitReader(r.Body, 4<<20)
+	if err := json.NewDecoder(body).Decode(&req); err != nil && err != io.EOF {
+		http.Error(w, "invalid facts request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	path, err := ExpandUser(dir, req.User)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	facts, err := ServerFacts(path, req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(facts); err != nil {
+		h.opts.Warnf("gitp2p: write facts response: %v", err)
+	}
+}
+
+// serveSync accepts a multipart request: a "meta" JSON part describing where to
+// land and one "bundle" part holding the git objects.
 func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, dir string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	q := r.URL.Query()
-	opts := ApplyOptions{
-		Dir:            dir,
-		Target:         strings.TrimSpace(q.Get("target")),
-		Snapshot:       strings.TrimSpace(q.Get("snapshot")),
-		Excludes:       q["exclude"],
-		MaxBundleBytes: h.opts.MaxBundleBytes,
-		Force:          q.Get("force") == "1" || q.Get("force") == "true",
-		NoBackup:       q.Get("backup") == "0" || q.Get("backup") == "false",
-	}
-	if opts.Target == "" || opts.Snapshot == "" {
-		http.Error(w, "target and snapshot are required", http.StatusBadRequest)
+	ct := r.Header.Get("Content-Type")
+	if !strings.HasPrefix(ct, "multipart/form-data") {
+		http.Error(w, "expected multipart/form-data with meta and bundle parts", http.StatusBadRequest)
 		return
 	}
 
@@ -131,21 +155,60 @@ func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, dir string) 
 	bundlePath := tmp.Name()
 	defer os.Remove(bundlePath)
 
-	// One byte past the limit is enough to know the body is too large.
-	n, err := io.Copy(tmp, io.LimitReader(r.Body, h.opts.MaxBundleBytes+1))
-	closeErr := tmp.Close()
-	if err == nil {
-		err = closeErr
-	}
+	opts := ApplyOptions{Dir: dir, BundlePath: bundlePath, MaxBundleBytes: h.opts.MaxBundleBytes}
+	var meta *SyncRequest
+
+	reader, err := r.MultipartReader()
 	if err != nil {
+		http.Error(w, "invalid multipart body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	for {
+		part, nextErr := reader.NextPart()
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			http.Error(w, "invalid multipart body: "+nextErr.Error(), http.StatusBadRequest)
+			return
+		}
+		switch part.FormName() {
+		case "meta":
+			var req SyncRequest
+			if decErr := json.NewDecoder(io.LimitReader(part, 8<<20)).Decode(&req); decErr != nil {
+				http.Error(w, "invalid meta part: "+decErr.Error(), http.StatusBadRequest)
+				return
+			}
+			meta = &req
+		case "bundle":
+			// One byte past the limit is enough to know the body is too large.
+			n, copyErr := io.Copy(tmp, io.LimitReader(part, h.opts.MaxBundleBytes+1))
+			if copyErr != nil {
+				http.Error(w, copyErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			if n > h.opts.MaxBundleBytes {
+				http.Error(w, fmt.Sprintf("bundle exceeds %d bytes", h.opts.MaxBundleBytes), http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
+	}
+	if err := tmp.Close(); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if n > h.opts.MaxBundleBytes {
-		http.Error(w, fmt.Sprintf("bundle exceeds %d bytes", h.opts.MaxBundleBytes), http.StatusRequestEntityTooLarge)
+	if meta == nil {
+		http.Error(w, "missing meta part", http.StatusBadRequest)
 		return
 	}
-	opts.BundlePath = bundlePath
+	opts.Target = strings.TrimSpace(meta.Target)
+	opts.Snapshot = strings.TrimSpace(meta.Snapshot)
+	opts.Ignored = meta.Ignored
+	opts.Force = meta.Force
+	if opts.Target == "" || opts.Snapshot == "" {
+		http.Error(w, "target and snapshot are required", http.StatusBadRequest)
+		return
+	}
 
 	res, err := ApplyBundle(opts)
 	if err != nil {
@@ -198,6 +261,7 @@ const (
 	endpointUploadPack endpointKind = iota
 	endpointInfoRefs
 	endpointSync
+	endpointFacts
 )
 
 // splitEndpoint returns the repository segment and which step was requested.
@@ -217,6 +281,8 @@ func splitEndpoint(path string) (encoded string, kind endpointKind, ok bool) {
 		return segs[len(segs)-2], endpointUploadPack, true
 	case "sync":
 		return segs[len(segs)-2], endpointSync, true
+	case "facts":
+		return segs[len(segs)-2], endpointFacts, true
 	default:
 		return "", 0, false
 	}

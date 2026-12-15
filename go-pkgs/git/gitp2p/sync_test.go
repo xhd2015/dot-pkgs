@@ -3,7 +3,6 @@ package gitp2p
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,31 +29,22 @@ func statusPorcelain(t *testing.T, dir string) string {
 	return strings.TrimSpace(out)
 }
 
-// probeDir is the in-process stand-in for the remote probe: it reports exactly
-// what RemoteSnapshotScript reports on the remote host.
-func probeDir(t *testing.T, dir string, excludes []string) Facts {
+// probeDir is the in-process stand-in for the /facts endpoint: it runs the very
+// same ServerFacts the server runs.
+func probeDir(t *testing.T, dir string, req FactsRequest) Facts {
 	t.Helper()
-	snap, err := TakeSnapshot(dir, SnapshotOptions{Excludes: excludes})
+	f, err := ServerFacts(dir, req)
 	if err != nil {
-		t.Fatalf("snapshot %s: %v", dir, err)
-	}
-	f := Facts{Path: dir, Head: snap.Head, Tree: snap.Tree, Dirty: snap.Dirty}
-	if v, err := SnapshotTree(dir, "HEAD", excludes); err == nil {
-		f.HeadTree = v
-	}
-	if out, err := gitOutput(dir, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync^{tree}"); err == nil {
-		f.LastSyncTree = strings.TrimSpace(out)
-	}
-	if out, err := gitOutput(dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
-		f.Branch = strings.TrimSpace(out)
+		t.Fatalf("facts %s: %v", dir, err)
 	}
 	return f
 }
 
-type fakeProber struct{ dir string }
+// fakeFacts answers like the /facts endpoint would, on this machine.
+type fakeFacts struct{ dir string }
 
-func (p fakeProber) Probe(ctx context.Context, remotePath string, excludes []string) (Facts, error) {
-	return probeDir(&testing.T{}, p.dir, excludes), nil
+func (p fakeFacts) Facts(ctx context.Context, remotePath string, req FactsRequest) (Facts, error) {
+	return ServerFacts(p.dir, req)
 }
 
 // localFetcher fetches from a checkout on the same machine; the real transport
@@ -95,7 +85,7 @@ func (u *dirUploader) UploadSync(ctx context.Context, req SyncRequest, bundle []
 		BundlePath: name,
 		Target:     req.Target,
 		Snapshot:   req.Snapshot,
-		Excludes:   req.Excludes,
+		Ignored:    req.Ignored,
 		Force:      req.Force,
 	})
 	if err != nil {
@@ -130,7 +120,7 @@ func syncOpts(local, remote string, up *dirUploader) SyncOptions {
 	return SyncOptions{
 		Local:    local,
 		Remote:   remote,
-		Prober:   fakeProber{dir: remote},
+		Facts:    fakeFacts{dir: remote},
 		Fetcher:  localFetcher{dir: remote},
 		Uploader: up,
 	}
@@ -175,7 +165,7 @@ func TestSyncTransfersFilesAndKeepsStatusParity(t *testing.T) {
 	if got, want := statusPorcelain(t, remote), statusPorcelain(t, local); got != want {
 		t.Fatalf("remote status:\n%s\nwant:\n%s", got, want)
 	}
-	if got, want := probeDir(t, remote, nil).Tree, probeDir(t, local, nil).Tree; got != want {
+	if got, want := probeDir(t, remote, FactsRequest{}).Tree, probeDir(t, local, FactsRequest{}).Tree; got != want {
 		t.Fatalf("tree mismatch: remote %s local %s", got, want)
 	}
 }
@@ -428,10 +418,10 @@ func withoutExcluded(porcelain string) string {
 	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
-// TestRemoteSnapshotScriptMatchesLocalSnapshot runs the exact shell the remote
-// host runs and compares it with the in-process snapshot. It is the guard for
-// ordering bugs in that script (staging the worktree re-adds excluded paths).
-func TestRemoteSnapshotScriptMatchesLocalSnapshot(t *testing.T) {
+// TestServerFactsMatchesLocalSnapshot checks that the facts endpoint and the
+// local snapshot agree on the same exclusion set: that equality is what makes
+// two checkouts comparable at all.
+func TestServerFactsMatchesLocalSnapshot(t *testing.T) {
 	dir := initRepo(t)
 	writeFile(t, dir, "tracked.txt", "keep\n")
 	gitT(t, dir, "add", "-A")
@@ -445,31 +435,34 @@ func TestRemoteSnapshotScriptMatchesLocalSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("local snapshot: %v", err)
 	}
-	script := RemoteSnapshotScript(dir, DefaultExcludes())
-	cmd := exec.Command("sh", "-c", script)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("script failed: %v\n%s", err, out)
-	}
-	got, err := ParseRemoteFacts(dir, string(out))
-	if err != nil {
-		t.Fatalf("parse: %v", err)
+	got := probeDir(t, dir, FactsRequest{Ignored: mustIgnored(t, dir), Mode: IgnoreUnion})
+	if got.Tree != want.Tree {
+		t.Fatalf("facts tree %s != local snapshot %s", got.Tree, want.Tree)
 	}
 	if got.Head != want.Head {
 		t.Fatalf("head = %s want %s", got.Head, want.Head)
 	}
-	if got.Tree != want.Tree {
-		t.Fatalf("tree = %s want %s\nscript output:\n%s", got.Tree, want.Tree, out)
-	}
-	if got.HeadTree, err = SnapshotTree(dir, "HEAD", nil); err != nil {
-		t.Fatal(err)
+	if got.Dirty != want.Dirty {
+		t.Fatalf("paths = %d want %d", got.Dirty, want.Dirty)
 	}
 	if got.Tree == got.HeadTree {
 		t.Fatal("fixture is not dirty; the test would prove nothing")
 	}
-	if got.Dirty != want.Dirty {
-		t.Fatalf("paths = %d want %d", got.Dirty, want.Dirty)
+	if len(got.Changes) != want.Dirty {
+		t.Fatalf("changes = %d, want %d", len(got.Changes), want.Dirty)
 	}
+	if len(got.EffectiveIgnored) == 0 {
+		t.Fatal("effective ignored set is empty")
+	}
+}
+
+func mustIgnored(t *testing.T, dir string) []string {
+	t.Helper()
+	ignored, err := Ignored(dir)
+	if err != nil {
+		t.Fatalf("ignored: %v", err)
+	}
+	return ignored
 }
 
 // TestSyncRemovesFileItCreatedEarlier guards the case where a file shipped by a
@@ -505,7 +498,7 @@ func TestSyncRemovesFileItCreatedEarlier(t *testing.T) {
 	if got, want := statusPorcelain(t, remote), statusPorcelain(t, local); got != want {
 		t.Fatalf("remote status:\n%s\nwant:\n%s", got, want)
 	}
-	if got, want := probeDir(t, remote, nil).Tree, probeDir(t, local, nil).Tree; got != want {
+	if got, want := probeDir(t, remote, FactsRequest{}).Tree, probeDir(t, local, FactsRequest{}).Tree; got != want {
 		t.Fatalf("trees still differ: %s vs %s", got, want)
 	}
 }

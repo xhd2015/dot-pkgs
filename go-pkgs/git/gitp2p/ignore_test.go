@@ -1,0 +1,296 @@
+package gitp2p
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// ignoreFixture builds a local and a remote checkout that agree on history but
+// hold different untracked files, with per-side .gitignore entries:
+//
+//	local  ignores  local-only-ignored/
+//	remote ignores  remote-only-ignored/
+//
+// Both sides also carry files under the other side's ignored directory.
+func ignoreFixture(t *testing.T) (local, remote string) {
+	t.Helper()
+	local, remote = pair(t)
+
+	// Local ignores only local-only-ignored/, remote ignores only
+	// remote-only-ignored/ — written to the per-clone exclude file so the two
+	// checkouts keep the same HEAD.
+	writeIgnore(t, local, "local-only-ignored/")
+	writeIgnore(t, remote, "remote-only-ignored/")
+
+	writeFile(t, local, "local-only-ignored/a.txt", "ignored locally\n")
+	writeFile(t, remote, "local-only-ignored/a.txt", "ignored locally\n")
+
+	// This one exists only on the remote, hidden by the remote's own rule.
+	writeFile(t, remote, "remote-only-ignored/b.txt", "ignored remotely\n")
+
+	return local, remote
+}
+
+func writeIgnore(t *testing.T, dir, pattern string) {
+	t.Helper()
+	path := filepath.Join(dir, ".git", "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(pattern + "\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestIgnoredListsCollapseDirectories keeps the wire payload small: a fully
+// ignored directory is one entry, not one per file.
+func TestIgnoredListsCollapseDirectories(t *testing.T) {
+	dir := initRepo(t)
+	writeIgnore(t, dir, "node_modules/")
+	writeFile(t, dir, "node_modules/pkg/a.js", "a")
+	writeFile(t, dir, "node_modules/pkg/deep/b.js", "b")
+
+	ignored, err := Ignored(dir)
+	if err != nil {
+		t.Fatalf("Ignored: %v", err)
+	}
+	if len(ignored) != 1 || ignored[0] != "node_modules/" {
+		t.Fatalf("ignored = %v, want one collapsed entry", ignored)
+	}
+}
+
+// TestEffectiveIgnoredModes locks the rule the user set: default is the union of
+// both sides, --force-match-local uses only the local rules.
+func TestEffectiveIgnoredModes(t *testing.T) {
+	local := []string{"a/", "shared/"}
+	remote := []string{"b/", "shared/"}
+	explicit := []string{"dist/"}
+
+	union := EffectiveIgnored(IgnoreUnion, local, remote, explicit)
+	for _, want := range []string{"a/", "b/", "shared/", "dist/"} {
+		if !contains(union, want) {
+			t.Fatalf("union = %v, missing %s", union, want)
+		}
+	}
+
+	localOnly := EffectiveIgnored(IgnoreLocal, local, remote, explicit)
+	if contains(localOnly, "b/") {
+		t.Fatalf("local mode must ignore the remote rules, got %v", localOnly)
+	}
+	for _, want := range []string{"a/", "shared/", "dist/"} {
+		if !contains(localOnly, want) {
+			t.Fatalf("local mode = %v, missing %s", localOnly, want)
+		}
+	}
+}
+
+func contains(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestUnionIgnoresEitherSide: with no flag, a file ignored by either side is out
+// of the plan on both sides, so the trees still match.
+func TestUnionIgnoresEitherSide(t *testing.T) {
+	local, remote := ignoreFixture(t)
+
+	up := &dirUploader{dir: remote}
+	res, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if res.Mode != IgnoreUnion {
+		t.Fatalf("mode = %s, want union", res.Mode)
+	}
+	// Both sides' ignored directories are excluded: the union. So is the
+	// default list.
+	for _, want := range []string{"local-only-ignored/", "remote-only-ignored/", "node_modules/"} {
+		if !contains(res.EffectiveIgnored, want) {
+			t.Fatalf("effective ignored %v is missing %s", res.EffectiveIgnored, want)
+		}
+	}
+	// Untracked-ignored files are not what makes the sync dirty.
+	if res.Local.Dirty != 0 {
+		t.Fatalf("local dirty = %d, want 0 (only ignored files differ)", res.Local.Dirty)
+	}
+	if res.Action != "noop" {
+		t.Fatalf("action = %q, want noop", res.Action)
+	}
+}
+
+// TestForceUsesOnlyLocalIgnores is the counterpart: with --force-match-local the
+// remote's rules have no say, so a directory ignored only there is ordinary
+// untracked content and gets replaced by what the client has.
+func TestForceUsesOnlyLocalIgnores(t *testing.T) {
+	local, remote := ignoreFixture(t)
+	// The client also has a file of its own in its ignored directory.
+	writeFile(t, local, "extra.txt", "from the client\n")
+
+	up := &dirUploader{dir: remote}
+	res, err := Sync(context.Background(), forceOpts(local, remote, up))
+	if err != nil {
+		t.Fatalf("forced sync: %v", err)
+	}
+	if res.Mode != IgnoreLocal {
+		t.Fatalf("mode = %s, want local", res.Mode)
+	}
+	if contains(res.EffectiveIgnored, "remote-only-ignored/") {
+		t.Fatalf("forced sync kept the remote ignore rule: %v", res.EffectiveIgnored)
+	}
+	if !contains(res.EffectiveIgnored, "local-only-ignored/") {
+		t.Fatalf("forced sync dropped the local ignore rule: %v", res.EffectiveIgnored)
+	}
+	// The remote's copy of a file the remote ignored is now ordinary untracked
+	// content, and the client has none of it: force removes it.
+	if _, err := os.Stat(filepath.Join(remote, "remote-only-ignored/b.txt")); err == nil {
+		t.Fatal("remote-only-ignored/b.txt survived a forced sync")
+	}
+	// The client's own file made it across.
+	content, err := os.ReadFile(filepath.Join(remote, "extra.txt"))
+	if err != nil || string(content) != "from the client\n" {
+		t.Fatalf("extra.txt not delivered: %v (%q)", err, content)
+	}
+}
+
+// TestDifferentIgnoreRulesStillSync covers the case that used to be broken: the
+// remote ignores dist/, the client does not and has files there. With the union
+// both sides exclude it, so their snapshots agree.
+func TestDifferentIgnoreRulesStillSync(t *testing.T) {
+	local, remote := pair(t)
+	writeIgnore(t, remote, "dist/")
+	writeFile(t, local, "dist/app.js", "built\n")
+	writeFile(t, local, "mod.txt", "changed\n")
+
+	up := &dirUploader{dir: remote}
+	res, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err != nil {
+		t.Fatalf("sync with differing ignore rules: %v", err)
+	}
+	if !contains(res.EffectiveIgnored, "dist/") {
+		t.Fatalf("effective ignored = %v, want dist/ from the remote", res.EffectiveIgnored)
+	}
+	if _, err := os.Stat(filepath.Join(remote, "dist/app.js")); err == nil {
+		t.Fatal("dist/ should not have been transferred")
+	}
+	// The tracked change still landed and the trees agree.
+	if got, want := probeDir(t, remote, FactsRequest{}).Tree, probeDir(t, local, FactsRequest{}).Tree; got != want {
+		t.Fatalf("trees differ after sync: %s vs %s", got, want)
+	}
+}
+
+// TestTrackedFileMatchingIgnorePatternStays: ignore rules never remove committed
+// content, in either mode.
+func TestTrackedFileMatchingIgnorePatternStays(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "dist/committed.js", "committed\n")
+	gitT(t, local, "add", "-A")
+	gitT(t, local, "commit", "-q", "-m", "commit inside an ignored dir")
+	writeIgnore(t, local, "dist/")
+
+	snap, err := TakeSnapshot(local, SnapshotOptions{})
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if snap.Dirty != 0 {
+		t.Fatalf("dirty = %d, want 0: a committed file is never 'ignored'", snap.Dirty)
+	}
+	files := gitT(t, local, "ls-tree", "-r", "--name-only", snap.Tree)
+	if !strings.Contains(files, "dist/committed.js") {
+		t.Fatalf("snapshot dropped a committed file: %s", files)
+	}
+
+	up := &dirUploader{dir: remote}
+	if _, err := Sync(context.Background(), syncOpts(local, remote, up)); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(remote, "dist/committed.js")); err != nil {
+		t.Fatalf("committed file missing on the remote: %v", err)
+	}
+}
+
+// TestDefaultExcludesApplyInBothModes keeps the built-in list working whichever
+// ignore mode is used.
+func TestDefaultExcludesApplyInBothModes(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		local, remote := pair(t)
+		writeFile(t, local, "artifacts/big.bin", strings.Repeat("x", 3<<20))
+		writeFile(t, local, "mod.txt", "changed\n")
+
+		up := &dirUploader{dir: remote}
+		opts := syncOpts(local, remote, up)
+		if force {
+			opts = forceOpts(local, remote, up)
+		}
+		res, err := Sync(context.Background(), opts)
+		if err != nil {
+			t.Fatalf("force=%v: %v", force, err)
+		}
+		if res.Bytes > 1<<20 {
+			t.Fatalf("force=%v: payload %d bytes, expected artifacts/ to be excluded", force, res.Bytes)
+		}
+		if _, err := os.Stat(filepath.Join(remote, "artifacts/big.bin")); err == nil {
+			t.Fatalf("force=%v: excluded artifact was transferred", force)
+		}
+	}
+}
+
+// TestFactsRouteReturnsEffectiveIgnored exercises the /facts endpoint over HTTP.
+func TestFactsRouteReturnsEffectiveIgnored(t *testing.T) {
+	local, remote := ignoreFixture(t)
+	srv := newHandler(t, t.TempDir(), filepath.Dir(remote))
+
+	req := FactsRequest{Ignored: mustIgnored(t, local), Mode: IgnoreUnion, Excludes: DefaultExcludes()}
+	body, err := jsonMarshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := httpPostJSON(srv.URL+"/"+EncodeRepo(remote)+"/facts", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var out Facts
+	if err := jsonDecode(resp.Body, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"local-only-ignored/", "remote-only-ignored/"} {
+		if !contains(out.EffectiveIgnored, want) {
+			t.Fatalf("effective ignored = %v, missing %s", out.EffectiveIgnored, want)
+		}
+	}
+	if !contains(out.EffectiveIgnored, "node_modules/") {
+		t.Fatalf("effective ignored = %v, missing the default list", out.EffectiveIgnored)
+	}
+	if len(out.Changes) != 0 {
+		t.Fatalf("changes = %v, want none", out.Changes)
+	}
+}
+
+// jsonMarshal / httpPostJSON / jsonDecode keep the test above readable without
+// pulling the encoding/json, net/http and io imports into every helper.
+func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
+
+func jsonDecode(r io.Reader, v any) error { return json.NewDecoder(r).Decode(v) }
+
+func httpPostJSON(url string, body []byte) (*http.Response, error) {
+	return http.Post(url, "application/json", bytes.NewReader(body))
+}
