@@ -266,8 +266,8 @@ func TestTildeExpandsBeforeValidation(t *testing.T) {
 	}
 	srv := newHandler(t, home)
 
-	// A home-relative path that is not a repository: the answer has to be "not a
-	// git repository", not "repository must be an absolute path".
+	// A home-relative path that is not a checkout: the answer must be its state
+	// with "~" already expanded, not "repository must be an absolute path".
 	missing := "~/gitp2p-does-not-exist-" + filepath.Base(t.TempDir())
 
 	body, err := json.Marshal(FactsRequest{Mode: IgnoreUnion})
@@ -280,11 +280,24 @@ func TestTildeExpandsBeforeValidation(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	msg, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("facts status = %d body = %s, want 404 (path was expanded, then rejected)", resp.StatusCode, msg)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("facts status = %d body = %s, want 200 with a path state", resp.StatusCode, msg)
 	}
 	if strings.Contains(string(msg), "absolute path") {
 		t.Fatalf("path was validated before expansion: %s", msg)
+	}
+	var state struct {
+		Path  string `json:"path"`
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(msg, &state); err != nil {
+		t.Fatalf("decode %s: %v", msg, err)
+	}
+	if state.State != StatePathMissing {
+		t.Fatalf("state = %q, want missing (%s)", state.State, msg)
+	}
+	if state.Path != filepath.Join(home, strings.TrimPrefix(missing, "~/")) {
+		t.Fatalf("path = %q, want the expanded home path", state.Path)
 	}
 
 	// The same for /sync: the meta part carries the user whose home to expand.
@@ -342,6 +355,88 @@ func TestExpandUser(t *testing.T) {
 
 // TestSyncLockSerialisesPerCheckout covers the concurrency guard: a second sync
 // on the same checkout is refused instead of interleaving with the first.
+// newHandlerWithCache serves home as the only allowed root, with cacheRoot as
+// the place cached repositories live.
+func newHandlerWithCache(t *testing.T, home, cacheRoot string) *httptest.Server {
+	t.Helper()
+	h := NewHTTPHandler(HTTPOptions{
+		Repos:     []string{home},
+		CacheRoot: cacheRoot,
+		Warnf:     func(format string, args ...any) { t.Logf("handler: "+format, args...) },
+	})
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func mustJSON(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// multipartBody builds the meta + bundle request the sync and cache-import
+// endpoints expect.
+func multipartBody(t *testing.T, meta []byte, bundle []byte) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	metaPart, err := mw.CreateFormField("meta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := metaPart.Write(meta); err != nil {
+		t.Fatal(err)
+	}
+	bundlePart, err := mw.CreateFormFile("bundle", "b.bundle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bundlePart.Write(bundle); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes(), mw.FormDataContentType()
+}
+
+func postJSONInto(t *testing.T, url string, body any, out any) {
+	t.Helper()
+	resp, err := httpPostJSON(url, mustJSON(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("%s: status %d: %s", url, resp.StatusCode, raw)
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		t.Fatalf("%s: decode %s: %v", url, raw, err)
+	}
+}
+
+func uploadBundle(t *testing.T, url string, meta any, bundlePath string) {
+	t.Helper()
+	b, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, contentType := multipartBody(t, mustJSON(meta), b)
+	resp, err := http.Post(url, contentType, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("%s: status %d: %s", url, resp.StatusCode, raw)
+	}
+}
+
 func TestSyncLockSerialisesPerCheckout(t *testing.T) {
 	dir := t.TempDir()
 	unlock, ok := lockCheckout(dir)
@@ -373,5 +468,113 @@ func TestSyncLockSerialisesPerCheckout(t *testing.T) {
 func TestSyncTimeoutFails(t *testing.T) {
 	if _, err := gitOutputTimeout(t.TempDir(), time.Millisecond, "gc", "--quiet"); err == nil {
 		t.Fatal("expected a timeout error")
+	}
+}
+
+// TestInitEndpoints covers the HTTP surface of the cache and init flow the way a
+// client uses it: lookup -> import -> worktree.
+func TestInitEndpoints(t *testing.T) {
+	home := t.TempDir()
+	cacheRoot := filepath.Join(home, "repos")
+	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := newHandlerWithCache(t, home, cacheRoot)
+
+	// A local repository with an origin, standing in for this machine's checkout.
+	local := initRepo(t)
+	writeFile(t, local, "a.txt", "a\n")
+	gitT(t, local, "add", "-A")
+	gitT(t, local, "commit", "-q", "-m", "a")
+	gitT(t, local, "remote", "add", "origin", "git@github.com:xhd2015/demo.git")
+
+	// 1) lookup: nothing cached yet -> created
+	var info CacheInfo
+	postJSONInto(t, srv.URL+"/api/gitp2p/_cache/lookup", CacheRequest{
+		Origin: "ssh://git@github.com/xhd2015/demo", Basename: "demo", User: "root",
+	}, &info)
+	if !info.Created || info.Cache != filepath.Join(cacheRoot, "demo") {
+		t.Fatalf("lookup = %+v", info)
+	}
+	if info.HasCommit {
+		t.Fatal("an empty cache cannot have the commit")
+	}
+
+	// 2) import a bundle of the local history
+	bundle := filepath.Join(t.TempDir(), "b.bundle")
+	head := strings.TrimSpace(gitT(t, local, "rev-parse", "HEAD"))
+	gitT(t, local, "update-ref", "refs/gitp2p/cache", head)
+	gitT(t, local, "bundle", "create", bundle, "refs/gitp2p/cache")
+	uploadBundle(t, srv.URL+"/api/gitp2p/_cache/fetch", map[string]string{"cache": info.Cache}, bundle)
+
+	// 3) the same lookup now reports the commit
+	var again CacheInfo
+	postJSONInto(t, srv.URL+"/api/gitp2p/_cache/lookup", CacheRequest{
+		Origin: "https://github.com/xhd2015/demo.git", Basename: "demo", Commit: head, User: "root",
+	}, &again)
+	if again.Created || !again.HasCommit {
+		t.Fatalf("second lookup = %+v", again)
+	}
+
+	// 4) init: the target becomes a worktree of the cache
+	target := filepath.Join(home, "workspaces", "demo")
+	var initRes InitResult
+	postJSONInto(t, srv.URL+"/api/gitp2p/"+EncodeRepo(target)+"/init", InitRequest{
+		Cache: info.Cache, Commit: head, Branch: "master", User: "root", Target: target,
+	}, &initRes)
+	if !initRes.Created || initRes.Path != target {
+		t.Fatalf("init = %+v", initRes)
+	}
+	if !isCheckout(target) {
+		t.Fatal("the target is not a checkout")
+	}
+
+	// 5) facts now report a repository, not a missing path
+	resp, err := httpPostJSON(srv.URL+"/api/gitp2p/"+EncodeRepo(target)+"/facts",
+		mustJSON(FactsRequest{Mode: IgnoreUnion, Ignored: []string{}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var facts Facts
+	if err := json.NewDecoder(resp.Body).Decode(&facts); err != nil {
+		t.Fatal(err)
+	}
+	if facts.State != StatePathRepo {
+		t.Fatalf("facts state = %q", facts.State)
+	}
+	if facts.Head != head {
+		t.Fatalf("facts head = %q, want %q", facts.Head, head)
+	}
+
+	// 6) a missing path answers with its state instead of an error
+	missing := filepath.Join(home, "workspaces", "not-there")
+	resp2, err := httpPostJSON(srv.URL+"/api/gitp2p/"+EncodeRepo(missing)+"/facts",
+		mustJSON(FactsRequest{Mode: IgnoreUnion}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("missing path facts status = %d, want 200 with a state", resp2.StatusCode)
+	}
+	var missingFacts Facts
+	if err := json.NewDecoder(resp2.Body).Decode(&missingFacts); err != nil {
+		t.Fatal(err)
+	}
+	if missingFacts.State != StatePathMissing {
+		t.Fatalf("state = %q, want missing", missingFacts.State)
+	}
+}
+
+// TestCacheHomeEndpoint answers where "~" points, which is how a client defaults
+// a remote path.
+func TestCacheHomeEndpoint(t *testing.T) {
+	home := t.TempDir()
+	srv := newHandlerWithCache(t, home, filepath.Join(home, "repos"))
+	var info HomeInfo
+	postJSONInto(t, srv.URL+"/api/gitp2p/_cache/home", HomeRequest{User: "root"}, &info)
+	if info.Home == "" {
+		t.Fatalf("home = %+v", info)
 	}
 }

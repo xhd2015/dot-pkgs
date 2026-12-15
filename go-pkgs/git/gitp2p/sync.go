@@ -41,9 +41,26 @@ type FactsProvider interface {
 	Facts(ctx context.Context, remotePath string, req FactsRequest) (Facts, error)
 }
 
+// Initializer finds or creates the cache repository and turns a missing remote
+// path into a worktree of it. It is only used when a forced sync targets a path
+// that does not exist yet (or is empty).
+type Initializer interface {
+	LookupCache(ctx context.Context, req CacheRequest) (CacheInfo, error)
+	PushCache(ctx context.Context, cache string, bundle []byte) error
+	InitWorktree(ctx context.Context, req InitRequest) (InitResult, error)
+}
+
 // Uploader ships a bundle to the remote and has it applied there.
 type Uploader interface {
 	UploadSync(ctx context.Context, req SyncRequest, bundle []byte) (SyncResponse, error)
+}
+
+// InitReport records what a first sync had to set up.
+type InitReport struct {
+	RemoteState string     `json:"remote_state"` // missing | empty
+	Cache       CacheInfo  `json:"cache"`
+	CloneBytes  int64      `json:"clone_bytes"`
+	Worktree    InitResult `json:"worktree"`
 }
 
 // Conflict is one path where the two checkouts disagree and syncing would lose
@@ -79,15 +96,20 @@ type SyncOptions struct {
 	Remote string
 	User   string
 
-	Excludes []string
-	DryRun   bool
-	Force    bool
-	MaxBytes int64
-	MaxPaths int
-	TempDir  string
-	Facts    FactsProvider
-	Fetcher  Fetcher
-	Uploader Uploader
+	Excludes    []string
+	DryRun      bool
+	Force       bool
+	MaxBytes    int64
+	MaxPaths    int
+	TempDir     string
+	Facts       FactsProvider
+	Fetcher     Fetcher
+	Uploader    Uploader
+	Initializer Initializer
+	// Origin overrides the local remote.origin.url (defaults to reading it).
+	Origin string
+	// Branch overrides the local branch name (defaults to reading it).
+	Branch string
 }
 
 // SyncResult describes what Sync did (or would do, in dry-run mode).
@@ -104,14 +126,16 @@ type SyncResult struct {
 	Conflicts []Conflict
 	// Discards is what a forced sync would drop (also filled for dry runs).
 	Discards []Conflict
-	State    State
-	Ahead    int
-	Behind   int
-	Action   string // "noop", "ff", "files", "ff+files"
-	Bytes    int64
-	Paths    int
-	Noop     bool
-	Applied  *SyncResponse
+	// Init describes the initialisation of a missing/empty remote path.
+	Init    *InitReport
+	State   State
+	Ahead   int
+	Behind  int
+	Action  string // "noop", "ff", "files", "ff+files"
+	Bytes   int64
+	Paths   int
+	Noop    bool
+	Applied *SyncResponse
 }
 
 // Sync makes the remote checkout match this machine's, transferring only what
@@ -164,6 +188,45 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	}
 	res.LocalIgnored = localIgnored
 	res.EffectiveIgnored = remote.EffectiveIgnored
+
+	// A path that is not a checkout yet: only a forced sync creates it, as a
+	// worktree of the cached repository for this origin.
+	if state := remote.State; state != "" && state != StatePathRepo {
+		if state == StatePathNotEmpty {
+			return res, fmt.Errorf("gitp2p sync: %s exists and is not a git checkout", remote.Path)
+		}
+		if !o.Force {
+			return res, &ConflictError{
+				Reason: fmt.Sprintf("remote path is %s: %s", state, remote.Path),
+				Detail: []string{"--force-match-local creates it as a worktree of a cached repository, then copies your changes"},
+			}
+		}
+		if o.Initializer == nil {
+			return res, fmt.Errorf("gitp2p sync: remote path is %s and no initializer is available", state)
+		}
+		report, initErr := initialise(ctx, o, remotePath, state)
+		if initErr != nil {
+			return res, initErr
+		}
+		res.Init = &report
+
+		// The path is a checkout now: read its state again so the rest of the
+		// sync runs against the real thing.
+		remote, err = o.Facts.Facts(ctx, o.Remote, FactsRequest{
+			Ignored:  localIgnored,
+			Mode:     mode,
+			Excludes: explicit,
+			User:     o.User,
+		})
+		if err != nil {
+			return res, err
+		}
+		res.Remote = remote
+		res.EffectiveIgnored = remote.EffectiveIgnored
+		if strings.TrimSpace(remote.Path) != "" {
+			remotePath = remote.Path
+		}
+	}
 
 	local, err := TakeSnapshot(o.Local, SnapshotOptions{
 		Excludes:       remote.EffectiveIgnored,
@@ -367,6 +430,122 @@ func conflictDetail(conflicts []Conflict) []string {
 		"paths: " + strings.Join(paths, ", "),
 		"run with --force-match-local to replace them (the server keeps a backup)",
 	}
+}
+
+// initialise turns a missing or empty remote path into a worktree of the cached
+// repository for this origin, importing whatever commits the cache lacks.
+func initialise(ctx context.Context, o SyncOptions, remotePath, state string) (InitReport, error) {
+	report := InitReport{RemoteState: state}
+
+	head, branch, origin, err := localIdentity(o.Local)
+	if err != nil {
+		return report, err
+	}
+	if o.Branch != "" {
+		branch = o.Branch
+	}
+	if o.Origin != "" {
+		origin = o.Origin
+	}
+
+	cache, err := o.Initializer.LookupCache(ctx, CacheRequest{
+		Origin:   origin,
+		Basename: filepath.Base(filepath.Clean(o.Local)),
+		Commit:   head,
+		User:     o.User,
+	})
+	if err != nil {
+		return report, err
+	}
+	report.Cache = cache
+
+	// Only the commits the cache lacks travel; a cache that already holds this
+	// commit costs nothing (the "commit has" case).
+	if !cache.HasCommit {
+		bundle, size, bundleErr := cacheBundle(o.Local, head, cache.Tips, o.TempDir)
+		if bundleErr != nil {
+			return report, bundleErr
+		}
+		defer os.Remove(bundle)
+		if err := o.Initializer.PushCache(ctx, cache.Cache, mustReadFile(bundle)); err != nil {
+			return report, err
+		}
+		report.CloneBytes = size
+	}
+
+	worktree, err := o.Initializer.InitWorktree(ctx, InitRequest{
+		Cache:  cache.Cache,
+		Commit: head,
+		Branch: branch,
+		User:   o.User,
+		Target: remotePath,
+	})
+	if err != nil {
+		return report, err
+	}
+	report.Worktree = worktree
+	return report, nil
+}
+
+// cacheBundle writes a bundle of the local branch history that the cache does
+// not have yet (tips are its existing refs, which become bundle prerequisites).
+func cacheBundle(localDir, head string, tips []string, tempDir string) (path string, size int64, err error) {
+	dir, err := os.MkdirTemp(tempDir, "gitp2p-cache-")
+	if err != nil {
+		return "", 0, err
+	}
+	path = filepath.Join(dir, "cache.bundle")
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+
+	// A raw commit cannot be bundled; publish it under a transient ref.
+	const ref = "refs/gitp2p/cache"
+	if _, err = gitOutput(localDir, "update-ref", ref, head); err != nil {
+		return "", 0, err
+	}
+	defer func() { _, _ = gitOutput(localDir, "update-ref", "-d", ref) }()
+
+	args := []string{"bundle", "create", path, ref}
+	if len(tips) > 0 {
+		args = append(args, "--not")
+		args = append(args, tips...)
+	}
+	if _, err = gitOutput(localDir, args...); err != nil {
+		return "", 0, err
+	}
+	fi, statErr := os.Stat(path)
+	if statErr != nil {
+		err = statErr
+		return "", 0, err
+	}
+	return path, fi.Size(), nil
+}
+
+// localIdentity reads the three things an initialisation needs.
+func localIdentity(dir string) (head, branch, origin string, err error) {
+	out, err := gitOutput(dir, "rev-parse", "HEAD")
+	if err != nil {
+		return "", "", "", fmt.Errorf("%s is not a git worktree: %w", dir, err)
+	}
+	head = strings.TrimSpace(out)
+	if out, err = gitOutput(dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		branch = strings.TrimSpace(out)
+		if branch == "HEAD" {
+			branch = "" // detached locally too
+		}
+	}
+	if out, err = gitOutput(dir, "config", "--get", "remote.origin.url"); err == nil {
+		origin = strings.TrimSpace(out)
+	}
+	return head, branch, origin, nil
+}
+
+func mustReadFile(path string) []byte {
+	b, _ := os.ReadFile(path)
+	return b
 }
 
 // snapshotCommit writes the local working tree as a commit parented on HEAD, so

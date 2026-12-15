@@ -23,6 +23,9 @@ type HTTPOptions struct {
 	GitBin string
 	// MaxBundleBytes caps an uploaded sync bundle (0 means 64 MiB).
 	MaxBundleBytes int64
+	// CacheRoot is where cached repositories live (default /work/repos). Each
+	// cache backs any number of worktrees.
+	CacheRoot string
 	// Warnf receives non-fatal diagnostics; nil writes to stderr.
 	Warnf func(format string, args ...any)
 }
@@ -46,6 +49,9 @@ func NewHTTPHandler(opts HTTPOptions) http.Handler {
 	}
 	if opts.MaxBundleBytes <= 0 {
 		opts.MaxBundleBytes = 64 << 20
+	}
+	if opts.CacheRoot == "" {
+		opts.CacheRoot = "/work/repos"
 	}
 	if opts.Warnf == nil {
 		opts.Warnf = func(format string, args ...any) {
@@ -73,6 +79,20 @@ func lockCheckout(dir string) (func(), bool) {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Cache endpoints carry no repository in the path: they manage the caches
+	// themselves (lookup by origin, import objects).
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/_cache/lookup"):
+		h.serveCacheLookup(w, r)
+		return
+	case strings.HasSuffix(r.URL.Path, "/_cache/home"):
+		h.serveCacheHome(w, r)
+		return
+	case strings.HasSuffix(r.URL.Path, "/_cache/fetch"):
+		h.serveCacheFetch(w, r)
+		return
+	}
+
 	encoded, kind, ok := splitEndpoint(r.URL.Path)
 	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -83,12 +103,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the git protocol endpoints need the git directory. The worktree handlers
 	// resolve the path themselves: they only learn which user to expand "~" for
 	// after reading their request body.
-	if kind == endpointSync || kind == endpointFacts {
-		if kind == endpointFacts {
+	if kind == endpointSync || kind == endpointFacts || kind == endpointInit {
+		switch kind {
+		case endpointFacts:
 			h.serveFacts(w, r, encoded)
-			return
+		case endpointInit:
+			h.serveInit(w, r, encoded)
+		default:
+			h.serveSync(w, r, encoded)
 		}
-		h.serveSync(w, r, encoded)
 		return
 	}
 
@@ -131,9 +154,15 @@ func (h *handler) serveFacts(w http.ResponseWriter, r *http.Request, encoded str
 		http.Error(w, "invalid facts request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	path, err := h.resolveWorktreeAs(encoded, req.User)
+	path, err := h.resolvePathAs(encoded, req.User)
 	if err != nil {
 		writeResolveError(w, err)
+		return
+	}
+	if state := PathState(path); state != StatePathRepo {
+		// Not a checkout (yet): the client decides whether to initialise it.
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Facts{Path: path, State: state})
 		return
 	}
 	facts, err := ServerFacts(path, req)
@@ -145,6 +174,177 @@ func (h *handler) serveFacts(w http.ResponseWriter, r *http.Request, encoded str
 	if err := json.NewEncoder(w).Encode(facts); err != nil {
 		h.opts.Warnf("gitp2p: write facts response: %v", err)
 	}
+}
+
+// serveCacheHome answers where "~" points for a user, so the client can default
+// a remote path instead of hardcoding a layout.
+func (h *handler) serveCacheHome(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req HomeRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "invalid home request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	info, err := UserHome(req.User)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(info)
+}
+
+// serveCacheLookup finds or creates the cache repository for an origin url.
+func (h *handler) serveCacheLookup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req CacheRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "invalid cache request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	info, err := LookupCache(h.opts.CacheRoot, req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// The cache root must stay inside the served roots.
+	if _, err := h.validatePath(info.Cache); err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(info); err != nil {
+		h.opts.Warnf("gitp2p: write cache lookup response: %v", err)
+	}
+}
+
+// serveCacheFetch imports a bundle (multipart: meta + bundle) into a cache.
+func (h *handler) serveCacheFetch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		http.Error(w, "expected multipart/form-data with meta and bundle parts", http.StatusBadRequest)
+		return
+	}
+	tmp, err := os.CreateTemp("", "gitp2p-cache-*.bundle")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	bundlePath := tmp.Name()
+	defer os.Remove(bundlePath)
+
+	var meta struct {
+		Cache string `json:"cache"`
+	}
+	reader, err := r.MultipartReader()
+	if err != nil {
+		http.Error(w, "invalid multipart body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	var gotMeta, gotBundle bool
+	for {
+		part, nextErr := reader.NextPart()
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			http.Error(w, "invalid multipart body: "+nextErr.Error(), http.StatusBadRequest)
+			return
+		}
+		switch part.FormName() {
+		case "meta":
+			if decErr := json.NewDecoder(io.LimitReader(part, 1<<20)).Decode(&meta); decErr != nil {
+				http.Error(w, "invalid meta part: "+decErr.Error(), http.StatusBadRequest)
+				return
+			}
+			gotMeta = true
+		case "bundle":
+			n, copyErr := io.Copy(tmp, io.LimitReader(part, h.opts.MaxBundleBytes+1))
+			if copyErr != nil {
+				http.Error(w, copyErr.Error(), http.StatusInternalServerError)
+				return
+			}
+			if n > h.opts.MaxBundleBytes {
+				http.Error(w, fmt.Sprintf("bundle exceeds %d bytes", h.opts.MaxBundleBytes), http.StatusRequestEntityTooLarge)
+				return
+			}
+			gotBundle = true
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !gotMeta || !gotBundle {
+		http.Error(w, "meta and bundle parts are required", http.StatusBadRequest)
+		return
+	}
+
+	cache, err := h.validatePath(meta.Cache)
+	if err != nil {
+		writeResolveError(w, err)
+		return
+	}
+	if _, statErr := os.Stat(filepath.Join(cache, "config")); statErr != nil && !isCheckout(cache) {
+		http.Error(w, "not a cache repository", http.StatusNotFound)
+		return
+	}
+	if err := FetchIntoCache(cache, bundlePath); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"cache": cache})
+}
+
+// serveInit turns an empty or missing path into a worktree of a cache repository.
+func (h *handler) serveInit(w http.ResponseWriter, r *http.Request, encoded string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req InitRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "invalid init request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	target, err := h.resolvePathAs(encoded, req.User)
+	if err != nil {
+		writeResolveError(w, err)
+		return
+	}
+	req.Target = target
+
+	cache, err := h.validatePath(req.Cache)
+	if err != nil {
+		writeResolveError(w, err)
+		return
+	}
+	req.Cache = cache
+
+	unlock, acquired := lockCheckout(target)
+	if !acquired {
+		http.Error(w, "another sync is already running on this checkout", http.StatusConflict)
+		return
+	}
+	defer unlock()
+
+	res, err := EnsureWorktree(cache, req)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
 }
 
 // serveSync accepts a multipart request: a "meta" JSON part describing where to
@@ -265,6 +465,19 @@ func writeResolveError(w http.ResponseWriter, err error) {
 // and validates the result. Expansion happens before validation, because the
 // raw path ("~/src/x") is not absolute yet.
 func (h *handler) resolveWorktreeAs(encoded, user string) (string, error) {
+	p, err := h.resolvePathAs(encoded, user)
+	if err != nil {
+		return "", err
+	}
+	if _, statErr := os.Stat(filepath.Join(p, ".git")); statErr != nil {
+		return "", errNotARepo
+	}
+	return p, nil
+}
+
+// resolvePathAs decodes, expands "~" and validates the path without requiring a
+// checkout to exist yet (syncing into an empty path initialises it).
+func (h *handler) resolvePathAs(encoded, user string) (string, error) {
 	raw, err := decodeEncodedPath(encoded)
 	if err != nil {
 		return "", err
@@ -273,14 +486,7 @@ func (h *handler) resolveWorktreeAs(encoded, user string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%s", err)
 	}
-	p, err := h.validatePath(expanded)
-	if err != nil {
-		return "", err
-	}
-	if _, statErr := os.Stat(filepath.Join(p, ".git")); statErr != nil {
-		return "", errNotARepo
-	}
-	return p, nil
+	return h.validatePath(expanded)
 }
 
 // EncodeRepo is the path segment that identifies a repository on the wire.
@@ -296,6 +502,7 @@ const (
 	endpointInfoRefs
 	endpointSync
 	endpointFacts
+	endpointInit
 )
 
 // splitEndpoint returns the repository segment and which step was requested.
@@ -317,6 +524,8 @@ func splitEndpoint(path string) (encoded string, kind endpointKind, ok bool) {
 		return segs[len(segs)-2], endpointSync, true
 	case "facts":
 		return segs[len(segs)-2], endpointFacts, true
+	case "init":
+		return segs[len(segs)-2], endpointInit, true
 	default:
 		return "", 0, false
 	}

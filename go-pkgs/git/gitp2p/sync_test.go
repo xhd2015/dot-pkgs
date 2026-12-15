@@ -44,6 +44,11 @@ func probeDir(t *testing.T, dir string, req FactsRequest) Facts {
 type fakeFacts struct{ dir string }
 
 func (p fakeFacts) Facts(ctx context.Context, remotePath string, req FactsRequest) (Facts, error) {
+	// Mirror the endpoint: a path that is not a checkout yet answers with its
+	// state instead of failing, which is what drives initialisation.
+	if state := PathState(p.dir); state != StatePathRepo {
+		return Facts{Path: p.dir, State: state}, nil
+	}
 	return ServerFacts(p.dir, req)
 }
 

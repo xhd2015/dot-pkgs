@@ -1,0 +1,509 @@
+package gitp2p
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	userpkg "os/user"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Path states of a remote checkout, reported by Facts.State.
+const (
+	StatePathMissing  = "missing"    // nothing there yet
+	StatePathEmpty    = "empty"      // an empty directory
+	StatePathRepo     = "repo"       // a git checkout (worktree or clone)
+	StatePathNotEmpty = "not-a-repo" // exists with content, but is not a checkout
+)
+
+// HomeRequest asks which directory a user's "~" resolves to, so a client can
+// derive a default remote path without guessing.
+type HomeRequest struct {
+	User string `json:"user"`
+}
+
+// HomeInfo is the answer.
+type HomeInfo struct {
+	User string `json:"user"`
+	Home string `json:"home"`
+}
+
+// UserHome reports user's home directory (the server expands "~" for it).
+func UserHome(user string) (HomeInfo, error) {
+	info := HomeInfo{User: user}
+	if user == "" {
+		return info, fmt.Errorf("gitp2p: a user name is required")
+	}
+	home, err := homeDir(user)
+	if err != nil {
+		return info, err
+	}
+	info.Home = home
+	return info, nil
+}
+
+// CacheRequest asks the server to find (or create) the cached repository that
+// backs a checkout of originURL.
+type CacheRequest struct {
+	Origin   string `json:"origin"`   // the client's remote.origin.url
+	Basename string `json:"basename"` // preferred directory name under the cache root
+	Commit   string `json:"commit"`   // the commit the caller needs to have there
+	User     string `json:"user"`     // whose home to report and whose checkout may be created
+}
+
+// CacheInfo is the answer: where the cache is, whether it was just created, the
+// commit status and the tips the client can use to build a minimal bundle.
+type CacheInfo struct {
+	Origin    string   `json:"origin"`     // normalized origin used for matching
+	Cache     string   `json:"cache"`      // absolute path of the cached repository
+	Created   bool     `json:"created"`    // true when this call created it
+	Reused    bool     `json:"reused"`     // true when an existing cache matched
+	HasCommit bool     `json:"has_commit"` // whether Commit is already there
+	Tips      []string `json:"tips,omitempty"`
+	UserHome  string   `json:"user_home,omitempty"`
+}
+
+// InitRequest asks the server to make targetDir a worktree of cacheDir at commit.
+type InitRequest struct {
+	Cache   string `json:"cache"`
+	Commit  string `json:"commit"`
+	Branch  string `json:"branch"` // checked out branch; ignored when Detached is forced
+	User    string `json:"user"`   // owner of the new worktree
+	Target  string `json:"target"`
+	Timeout int    `json:"timeout_ms,omitempty"`
+}
+
+// InitResult reports what EnsureWorktree did.
+type InitResult struct {
+	Path     string `json:"path"`
+	Branch   string `json:"branch,omitempty"`
+	Detached bool   `json:"detached,omitempty"`
+	Created  bool   `json:"created"`
+	// Warning explains a fallback, e.g. a branch that was already checked out.
+	Warning string `json:"warning,omitempty"`
+}
+
+// NormalizeOrigin turns a remote URL into "host/owner/repo" so that the ssh and
+// https spellings of the same repository match: git@github.com:x/y.git,
+// ssh://git@github.com/x/y and https://github.com/x/y all normalize the same.
+func NormalizeOrigin(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	if !strings.Contains(raw, "://") {
+		// scp-like: [user@]host:path
+		at := strings.Index(raw, "@")
+		rest := raw
+		if at >= 0 {
+			rest = raw[at+1:]
+		}
+		if colon := strings.Index(rest, ":"); colon > 0 {
+			host := strings.ToLower(rest[:colon])
+			path := rest[colon+1:]
+			raw = "ssh://" + host + "/" + strings.TrimPrefix(path, "/")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("gitp2p: parse origin %q: %w", raw, err)
+	}
+	host := strings.ToLower(u.Hostname())
+	path := strings.Trim(u.Path, "/")
+	path = strings.TrimSuffix(path, ".git")
+	if host == "" || path == "" {
+		return "", fmt.Errorf("gitp2p: cannot normalise origin %q", raw)
+	}
+	return host + "/" + path, nil
+}
+
+// cacheIndex is the small registry next to the cache root, so a lookup does not
+// have to read every repository's config.
+type cacheIndex struct {
+	Version int           `json:"version"`
+	Entries []cacheRecord `json:"entries"`
+}
+
+type cacheRecord struct {
+	Origin     string `json:"origin"`
+	Normalized string `json:"normalized"`
+	Path       string `json:"path"`
+	CreatedAt  string `json:"created_at"`
+	CreatedBy  string `json:"created_by,omitempty"`
+}
+
+func indexFile(cacheRoot string) string {
+	return filepath.Join(cacheRoot, ".gitp2p-repos.json")
+}
+
+func loadIndex(cacheRoot string) cacheIndex {
+	idx := cacheIndex{Version: 1}
+	b, err := os.ReadFile(indexFile(cacheRoot))
+	if err != nil {
+		return idx
+	}
+	if err := json.Unmarshal(b, &idx); err != nil {
+		return cacheIndex{Version: 1}
+	}
+	return idx
+}
+
+func saveIndex(cacheRoot string, idx cacheIndex) error {
+	b, err := json.MarshalIndent(idx, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(indexFile(cacheRoot), append(b, '\n'), 0o644)
+}
+
+// repoOrigin reads a checkout's (or bare repository's) configured origin URL.
+func repoOrigin(dir string) string {
+	for _, cfg := range []string{filepath.Join(dir, ".git", "config"), filepath.Join(dir, "config")} {
+		cmd := exec.Command("git", "config", "-f", cfg, "--get", "remote.origin.url")
+		if out, err := cmd.Output(); err == nil {
+			if v := strings.TrimSpace(string(out)); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+// LookupCache finds the cache repository for req.Origin under cacheRoot, or
+// creates a new bare one named after req.Basename (with -1, -2 ... on collision).
+func LookupCache(cacheRoot string, req CacheRequest) (CacheInfo, error) {
+	info := CacheInfo{Origin: req.Origin}
+	if req.User != "" {
+		home, err := homeDir(req.User)
+		if err != nil {
+			return info, err
+		}
+		info.UserHome = home
+	}
+	normalized, err := NormalizeOrigin(req.Origin)
+	if err != nil {
+		return info, err
+	}
+	info.Origin = normalized
+
+	if normalized == "" {
+		// No origin to match on: fall back to the directory name, so a repository
+		// without a remote still gets a cache it can share.
+		base := sanitizeBasename(req.Basename)
+		if base == "" {
+			return info, fmt.Errorf("gitp2p: cannot name a cache without an origin url or a basename")
+		}
+		candidate := filepath.Join(cacheRoot, base)
+		if isCheckout(candidate) || isBareRepo(candidate) {
+			info.Cache = candidate
+			info.Reused = true
+			if req.Commit != "" {
+				info.HasCommit = hasCommit(candidate, req.Commit)
+			}
+			info.Tips = cacheTips(candidate)
+			return info, nil
+		}
+		target := uniqueCachePath(cacheRoot, base)
+		if err := initBareCache(target, ""); err != nil {
+			return info, err
+		}
+		info.Cache = target
+		info.Created = true
+		return info, nil
+	}
+
+	idx := loadIndex(cacheRoot)
+	for _, rec := range idx.Entries {
+		if rec.Normalized != normalized {
+			continue
+		}
+		if _, err := os.Stat(rec.Path); err != nil {
+			continue
+		}
+		info.Cache = rec.Path
+		info.Reused = true
+		if req.Commit != "" {
+			info.HasCommit = hasCommit(rec.Path, req.Commit)
+		}
+		info.Tips = cacheTips(rec.Path)
+		return info, nil
+	}
+
+	// Not indexed yet: look at what is already on disk (repositories cloned by
+	// other means) before creating anything.
+	if dir, ok := scanForOrigin(cacheRoot, normalized); ok {
+		info.Cache = dir
+		info.Reused = true
+		if req.Commit != "" {
+			info.HasCommit = hasCommit(dir, req.Commit)
+		}
+		info.Tips = cacheTips(dir)
+		recordCache(cacheRoot, idx, normalized, req.Origin, dir, false)
+		return info, nil
+	}
+
+	// The directory is named after the repository the origin points at: that is
+	// stable even when the local checkout is called something else. The
+	// client-supplied basename is only a fallback.
+	base := sanitizeBasename(path.Base(normalized))
+	if base == "" {
+		base = sanitizeBasename(req.Basename)
+	}
+	target := uniqueCachePath(cacheRoot, base)
+	if err := initBareCache(target, req.Origin); err != nil {
+		return info, err
+	}
+	info.Cache = target
+	info.Created = true
+	recordCache(cacheRoot, idx, normalized, req.Origin, target, true)
+	return info, nil
+}
+
+func recordCache(cacheRoot string, idx cacheIndex, normalized, rawOrigin, path string, created bool) {
+	idx.Entries = append(idx.Entries, cacheRecord{
+		Origin:     rawOrigin,
+		Normalized: normalized,
+		Path:       path,
+		CreatedAt:  time.Now().Format(time.RFC3339),
+	})
+	_ = saveIndex(cacheRoot, idx)
+}
+
+func sanitizeBasename(name string) string {
+	name = strings.TrimSpace(name)
+	name = strings.TrimSuffix(name, ".git")
+	name = strings.Trim(name, "/")
+	if name == "" || name == "." || name == ".." {
+		return ""
+	}
+	return name
+}
+
+// uniqueCachePath picks <root>/<base>, then <base>-1, <base>-2 ... until a path
+// is free.
+func uniqueCachePath(cacheRoot, base string) string {
+	candidate := filepath.Join(cacheRoot, base)
+	for i := 1; ; i++ {
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+		candidate = filepath.Join(cacheRoot, fmt.Sprintf("%s-%d", base, i))
+	}
+}
+
+// scanForOrigin looks through the cache root for a repository whose origin
+// matches, so checkouts cloned by other means are reused too.
+func scanForOrigin(cacheRoot, normalized string) (string, bool) {
+	entries, err := os.ReadDir(cacheRoot)
+	if err != nil {
+		return "", false
+	}
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		dir := filepath.Join(cacheRoot, e.Name())
+		origin := repoOrigin(dir)
+		if origin == "" {
+			continue
+		}
+		if n, err := NormalizeOrigin(origin); err == nil && n == normalized {
+			return dir, true
+		}
+	}
+	return "", false
+}
+
+// isBareRepo reports whether dir is a bare git repository.
+func isBareRepo(dir string) bool {
+	fi, err := os.Stat(filepath.Join(dir, "HEAD"))
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	_, refErr := os.Stat(filepath.Join(dir, "refs"))
+	_, cfgErr := os.Stat(filepath.Join(dir, "config"))
+	return refErr == nil && cfgErr == nil
+}
+
+func initBareCache(path, origin string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if out, err := exec.Command("git", "init", "--bare", "--quiet", path).CombinedOutput(); err != nil {
+		return fmt.Errorf("gitp2p: create cache %s: %v: %s", path, err, strings.TrimSpace(string(out)))
+	}
+	if origin != "" {
+		cmd := exec.Command("git", "-C", path, "remote", "add", "origin", origin)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("gitp2p: set origin on %s: %v: %s", path, err, strings.TrimSpace(string(out)))
+		}
+	}
+	// A freshly initialised bare repository gets a usable HEAD so worktree add
+	// does not complain about an unborn branch.
+	_ = exec.Command("git", "-C", path, "symbolic-ref", "HEAD", "refs/heads/master").Run()
+	return nil
+}
+
+func hasCommit(dir, commit string) bool {
+	if commit == "" {
+		return false
+	}
+	return exec.Command("git", "-C", dir, "cat-file", "-e", commit+"^{commit}").Run() == nil
+}
+
+// cacheTips lists the object ids the cache already holds refs for; the client
+// uses them as bundle prerequisites so only the missing commits travel.
+func cacheTips(dir string) []string {
+	out, err := exec.Command("git", "-C", dir, "for-each-ref", "--format=%(objectname)").Output()
+	if err != nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var tips []string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if _, ok := seen[line]; ok {
+			continue
+		}
+		seen[line] = struct{}{}
+		tips = append(tips, line)
+	}
+	sort.Strings(tips)
+	const limit = 200
+	if len(tips) > limit {
+		tips = tips[:limit]
+	}
+	return tips
+}
+
+// FetchIntoCache imports a bundle into the cache repository. The bundle's refs
+// are stored under refs/gitp2p/cache/* so they never clash with real branches.
+func FetchIntoCache(cacheDir, bundlePath string) error {
+	if cacheDir == "" || bundlePath == "" {
+		return fmt.Errorf("gitp2p: cache and bundle are required")
+	}
+	if out, err := exec.Command("git", "-C", cacheDir, "bundle", "verify", bundlePath).CombinedOutput(); err != nil {
+		return fmt.Errorf("gitp2p: verify bundle: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	// A bundle created without an explicit ref has a single head commit; fetch
+	// every branch it carries and let git fast-forward nothing (bare cache).
+	cmd := exec.Command("git", "-C", cacheDir, "fetch", "--quiet", "--no-tags", bundlePath,
+		"+refs/*:refs/gitp2p/cache/*")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("gitp2p: fetch bundle into cache: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// EnsureWorktree makes targetDir a worktree of cacheDir at commit, on branch
+// when that branch is free. A branch already checked out somewhere is not
+// stolen: the worktree is created detached and a warning is reported.
+func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
+	res := InitResult{Path: req.Target, Branch: req.Branch}
+	if cacheDir == "" || req.Target == "" || req.Commit == "" {
+		return res, fmt.Errorf("gitp2p: cache, target and commit are required")
+	}
+	if !hasCommit(cacheDir, req.Commit) {
+		return res, fmt.Errorf("gitp2p: commit %s is not in the cache %s", short(req.Commit), cacheDir)
+	}
+
+	if _, err := os.Stat(req.Target); err == nil {
+		entries, readErr := os.ReadDir(req.Target)
+		if readErr != nil {
+			return res, readErr
+		}
+		if len(entries) > 0 {
+			if !isCheckout(req.Target) {
+				return res, fmt.Errorf("gitp2p: %s exists and is not a git checkout (%d entries); refusing to initialise over it", req.Target, len(entries))
+			}
+			// Already a checkout: nothing to do, the caller continues with a
+			// normal sync.
+			res.Created = false
+			return res, nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(req.Target), 0o755); err != nil {
+		return res, err
+	}
+
+	args := []string{"-C", cacheDir, "worktree", "add", "--quiet"}
+	if req.Branch != "" {
+		args = append(args, "-B", req.Branch, req.Target, req.Commit)
+	} else {
+		args = append(args, "--detach", req.Target, req.Commit)
+	}
+	if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+		// The branch is probably checked out in another worktree of the cache.
+		detachedArgs := []string{"-C", cacheDir, "worktree", "add", "--quiet", "--detach", req.Target, req.Commit}
+		if out2, err2 := exec.Command("git", detachedArgs...).CombinedOutput(); err2 != nil {
+			return res, fmt.Errorf("gitp2p: worktree add %s: %v: %s / %v: %s",
+				req.Target, err, strings.TrimSpace(string(out)), err2, strings.TrimSpace(string(out2)))
+		}
+		res.Detached = true
+		res.Branch = ""
+		res.Warning = fmt.Sprintf("branch %q is already checked out elsewhere in %s; created a detached worktree", req.Branch, cacheDir)
+	}
+	res.Created = true
+	chownTree(req.Target, req.User)
+	return res, nil
+}
+
+// isCheckout reports whether dir is a git checkout (worktree or clone).
+func isCheckout(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+		return true
+	}
+	return false
+}
+
+// chownTree hands dir to user, best effort (the server usually runs as root).
+func chownTree(dir, user string) {
+	if user == "" {
+		return
+	}
+	home, err := homeDir(user)
+	if err != nil {
+		return
+	}
+	_ = home
+	ownershipApply(dir, user)
+}
+
+// ownershipApply changes ownership of dir and everything below it to user.
+func ownershipApply(dir, user string) {
+	u, err := userpkg.Lookup(user)
+	if err != nil {
+		return
+	}
+	uid, gid := parseID(u.Uid), parseID(u.Gid)
+	if uid < 0 || gid < 0 {
+		return
+	}
+	_ = filepath.WalkDir(dir, func(p string, _ os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		_ = os.Chown(p, uid, gid)
+		return nil
+	})
+}
+
+func parseID(s string) int {
+	n := 0
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return -1
+		}
+		n = n*10 + int(r-'0')
+	}
+	return n
+}

@@ -26,7 +26,10 @@ type FactsRequest struct {
 
 // Facts is one checkout's state, as reported by either side.
 type Facts struct {
-	Path   string `json:"path"`
+	Path string `json:"path"`
+	// State is "repo" for a checkout, or "missing" / "empty" / "not-a-repo"
+	// when the path is not one yet. A sync initialises the first two when forced.
+	State  string `json:"state"`
 	Head   string `json:"head"`
 	Branch string `json:"branch"`
 
@@ -54,7 +57,7 @@ func LocalFacts(dir string, excluded []string, includeIgnored bool) (Facts, erro
 	if err != nil {
 		return Facts{}, err
 	}
-	f := Facts{Path: dir, Head: snap.Head, Tree: snap.Tree, Dirty: snap.Dirty, Changes: snap.Paths}
+	f := Facts{Path: dir, State: StatePathRepo, Head: snap.Head, Tree: snap.Tree, Dirty: snap.Dirty, Changes: snap.Paths}
 	if out, err := gitOutput(dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 		f.Branch = strings.TrimSpace(out)
 	}
@@ -89,6 +92,28 @@ func ServerFacts(dir string, req FactsRequest) (Facts, error) {
 		facts.LastSyncTree = strings.TrimSpace(out)
 	}
 	return facts, nil
+}
+
+// PathState reports whether path is a checkout, missing, empty or something else.
+func PathState(path string) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return StatePathMissing
+		}
+		return StatePathNotEmpty
+	}
+	if !fi.IsDir() {
+		return StatePathNotEmpty
+	}
+	if isCheckout(path) {
+		return StatePathRepo
+	}
+	entries, err := os.ReadDir(path)
+	if err == nil && len(entries) == 0 {
+		return StatePathEmpty
+	}
+	return StatePathNotEmpty
 }
 
 // ExpandUser resolves a leading "~" in path against user's home directory. An

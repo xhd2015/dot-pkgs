@@ -53,6 +53,34 @@ check. The server therefore merges the sets and answers `effective_ignored`.
 Tracked files are never dropped by an ignore rule, even inside an excluded
 directory: exclusions only remove staged paths that are absent from `HEAD`'s tree.
 
+## First sync: creating the checkout (init)
+
+A `--force-match-local` sync into a path that **does not exist yet** (or is an
+empty directory) creates it. The target is always a **worktree**, never an
+independent clone, and the objects come from a cache so a second checkout of the
+same repository costs nothing:
+
+```
+1  lookup    find the cache for remote.origin.url under the cache root
+             (default /work/repos); none -> create a bare one named after the
+             repository, with -1, -2 ... when the name is taken
+2  ensure    the cache must hold the commit the local HEAD points at:
+             if it does not, a bundle with only the missing history is imported
+             (prerequisites = the cache's existing refs); if it does, no bytes move
+3  worktree  git -C <cache> worktree add -B <local branch> <target> <commit>
+             a branch already checked out in the cache is not stolen: the worktree
+             is created detached and a warning is printed
+4  dirty     the ordinary sync runs on top, so uncommitted changes are copied as
+             usual (ignore rules included)
+```
+
+Remote paths are matched by **normalised origin** (`git@github.com:a/b.git`,
+`ssh://git@github.com/a/b` and `https://github.com/a/b` are one repository), so a
+cache built once is reused by every destination.
+
+A path that exists with content and is *not* a checkout is never touched, and
+without `--force-match-local` a missing path is a refusal with a hint.
+
 ## Refusing vs forcing
 
 Without `--force-match-local` a sync refuses (`exit 2`) when it would discard
