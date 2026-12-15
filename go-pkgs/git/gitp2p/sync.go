@@ -209,9 +209,15 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	// does not override a claim that belongs to someone else.
 	this := Owner{Source: o.Source, Host: o.Host, User: o.User}
 	res.Owner = this
-	if remote.State == StatePathRepo {
-		if err := CheckOwner(remote.GitDir, remotePathOf(remote, o.Remote), this); err != nil {
-			return res, err
+	if remote.State == StatePathRepo && remote.Mapping != nil && !remote.Mapping.Matches(this.Source, this.Host) {
+		// The record arrived with the facts: it lives on the server's disk, so the
+		// comparison has to use what /facts reported rather than re-reading a path
+		// that does not exist here.
+		return res, &MappingError{
+			Remote: remotePathOf(remote, o.Remote),
+			Owner:  remote.Mapping,
+			This:   this,
+			GitDir: remote.GitDir,
 		}
 	}
 

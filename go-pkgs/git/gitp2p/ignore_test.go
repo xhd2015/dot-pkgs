@@ -812,3 +812,53 @@ func TestMappingConflictAnswersWithTheGitDir(t *testing.T) {
 		t.Fatalf("git_dir = %q, want %q", out.GitDir, gitDir)
 	}
 }
+
+// factsWithOwner answers like a server whose worktree is claimed by someone else,
+// without that record living on this machine's filesystem: exactly the shape a
+// real client sees, where the git dir is a path only the server can read.
+type factsWithOwner struct {
+	inner  FactsProvider
+	owner  *Owner
+	gitDir string
+}
+
+func (f factsWithOwner) Facts(ctx context.Context, remotePath string, req FactsRequest) (Facts, error) {
+	got, err := f.inner.Facts(ctx, remotePath, req)
+	if err != nil {
+		return got, err
+	}
+	got.Mapping = f.owner
+	got.GitDir = f.gitDir
+	return got, nil
+}
+
+// TestSyncRefusesAnOwnerReportedByTheServer: the client must not need the remote
+// git dir on its own disk to notice that the worktree belongs to another checkout.
+func TestSyncRefusesAnOwnerReportedByTheServer(t *testing.T) {
+	local, remote := pair(t)
+	up := &dirUploader{dir: remote}
+	opts := syncOpts(local, remote, up)
+	opts.Source = "/Users/me/other"
+	opts.Host = "mac-a"
+	opts.Facts = factsWithOwner{
+		inner:  fakeFacts{dir: remote},
+		owner:  &Owner{Source: "/Users/them/repo", Host: "mac-b", RecordedAt: "2026-12-15T19:02:11+08:00"},
+		gitDir: "/work/repos/x/worktrees/y", // a path that does not exist here
+	}
+	writeFile(t, local, "mod.txt", "changed\n")
+
+	_, err := Sync(context.Background(), opts)
+	me, ok := err.(*MappingError)
+	if !ok {
+		t.Fatalf("error = %T %v, want *MappingError", err, err)
+	}
+	if me.Owner.Source != "/Users/them/repo" || me.This.Source != "/Users/me/other" {
+		t.Fatalf("mapping error = %+v", me)
+	}
+	if me.GitDir == "" {
+		t.Fatal("the error must carry the server-side git dir for the hint")
+	}
+	if up.calls != 0 {
+		t.Fatal("nothing may be uploaded when the worktree belongs to another checkout")
+	}
+}
