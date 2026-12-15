@@ -87,6 +87,8 @@ func (u *dirUploader) UploadSync(ctx context.Context, req SyncRequest, bundle []
 	}
 	res, err := ApplyBundle(ApplyOptions{
 		Dir:        u.dir,
+		Source:     req.Source,
+		Host:       req.Host,
 		BundlePath: name,
 		Target:     req.Target,
 		Snapshot:   req.Snapshot,
@@ -101,6 +103,27 @@ func (u *dirUploader) UploadSync(ctx context.Context, req SyncRequest, bundle []
 		TreeAfter: res.TreeAfter, Paths: res.Paths, Ms: res.Ms,
 		Forced: res.Forced, Backup: res.Backup, Discarded: res.Discarded,
 	}, nil
+}
+
+// dirClaimer is the in-process stand-in for the /claim endpoint: the same
+// ownership check and record, on this machine's filesystem.
+type dirClaimer struct {
+	dir   string
+	calls int
+	last  Owner
+}
+
+func (c *dirClaimer) Claim(ctx context.Context, repo string, owner Owner) error {
+	c.calls++
+	c.last = owner
+	gitDir, err := AbsGitDir(c.dir)
+	if err != nil {
+		return err
+	}
+	if err := CheckOwner(gitDir, c.dir, owner); err != nil {
+		return err
+	}
+	return WriteOwner(gitDir, owner)
 }
 
 // pair creates a local checkout and a clone standing in for the remote.

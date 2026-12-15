@@ -48,6 +48,13 @@ type Facts struct {
 	// EffectiveIgnored is the exclusion set both sides must use; the server
 	// computes it and the client mirrors it, so the two trees stay comparable.
 	EffectiveIgnored []string `json:"effective_ignored,omitempty"`
+
+	// Mapping is the checkout this worktree belongs to, when one was recorded.
+	// Nil means unclaimed: the next sync records its own source.
+	Mapping *Owner `json:"mapping,omitempty"`
+	// GitDir is this checkout's git directory (per worktree), the place the
+	// mapping record lives.
+	GitDir string `json:"git_dir,omitempty"`
 }
 
 // LocalFacts reports the client-side checkout. excluded is the effective
@@ -71,6 +78,7 @@ func LocalFacts(dir string, excluded []string, includeIgnored bool) (Facts, erro
 // its own ignore set with the client's according to the requested mode, takes
 // the snapshot with that exact set and reports everything the client needs.
 func ServerFacts(dir string, req FactsRequest) (Facts, error) {
+	gitDir, _ := AbsGitDir(dir)
 	ignored, err := Ignored(dir)
 	if err != nil {
 		return Facts{}, err
@@ -88,6 +96,8 @@ func ServerFacts(dir string, req FactsRequest) (Facts, error) {
 	}
 	facts.Ignored = ignored
 	facts.EffectiveIgnored = excluded
+	facts.GitDir = gitDir
+	facts.Mapping = ReadOwner(gitDir)
 	if out, err := gitOutput(dir, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync^{tree}"); err == nil {
 		facts.LastSyncTree = strings.TrimSpace(out)
 	}

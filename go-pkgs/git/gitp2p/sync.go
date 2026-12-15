@@ -19,7 +19,9 @@ type SyncRequest struct {
 	Paths    int      `json:"paths"`
 	Bytes    int64    `json:"bytes"`
 	Force    bool     `json:"force"`
-	User     string   `json:"user,omitempty"` // expands a leading "~" in Repo
+	User     string   `json:"user,omitempty"`   // expands a leading "~" in Repo
+	Source   string   `json:"source,omitempty"` // this checkout's path, recorded on the remote
+	Host     string   `json:"host,omitempty"`   // and the machine it runs on
 }
 
 // SyncResponse is the server's report.
@@ -48,6 +50,13 @@ type Initializer interface {
 	LookupCache(ctx context.Context, req CacheRequest) (CacheInfo, error)
 	PushCache(ctx context.Context, cache string, bundle []byte) error
 	InitWorktree(ctx context.Context, req InitRequest) (InitResult, error)
+}
+
+// Claimer records which checkout a remote worktree belongs to. A sync that
+// changes nothing still has to claim the worktree, otherwise the next agent to
+// arrive would consider it free.
+type Claimer interface {
+	Claim(ctx context.Context, repo string, owner Owner) error
 }
 
 // Uploader ships a bundle to the remote and has it applied there.
@@ -105,7 +114,13 @@ type SyncOptions struct {
 	Facts       FactsProvider
 	Fetcher     Fetcher
 	Uploader    Uploader
+	Claimer     Claimer
 	Initializer Initializer
+	// Source is this checkout's absolute path and Host the machine it runs on;
+	// together they are written into the remote worktree so another agent (or
+	// another machine) cannot silently take it over.
+	Source string
+	Host   string
 	// Origin overrides the local remote.origin.url (defaults to reading it).
 	Origin string
 	// Branch overrides the local branch name (defaults to reading it).
@@ -127,7 +142,9 @@ type SyncResult struct {
 	// Discards is what a forced sync would drop (also filled for dry runs).
 	Discards []Conflict
 	// Init describes the initialisation of a missing/empty remote path.
-	Init    *InitReport
+	Init *InitReport
+	// Owner is this checkout's identity, as recorded on the remote worktree.
+	Owner   Owner
 	State   State
 	Ahead   int
 	Behind  int
@@ -186,6 +203,17 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	}
 	res.Remote = remote
 	res.Mode = mode
+
+	// Who owns this worktree? Checked before anything travels: two agents on one
+	// machine (or two machines) must not write into the same checkout, and force
+	// does not override a claim that belongs to someone else.
+	this := Owner{Source: o.Source, Host: o.Host, User: o.User}
+	res.Owner = this
+	if remote.State == StatePathRepo {
+		if err := CheckOwner(remote.GitDir, remotePathOf(remote, o.Remote), this); err != nil {
+			return res, err
+		}
+	}
 
 	// The server echoes the expanded, validated path. Everything that reaches the
 	// git protocol endpoint must use it: that endpoint has no idea about "~".
@@ -323,6 +351,9 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	default:
 		res.Action = "noop"
 		res.Noop = true
+		if err := o.claim(ctx, remotePath, this, res); err != nil {
+			return res, err
+		}
 		return res, nil
 	}
 	if o.Force {
@@ -385,12 +416,33 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		Bytes:    res.Bytes,
 		Force:    o.Force,
 		User:     o.User,
+		Source:   o.Source,
+		Host:     o.Host,
 	}, bundle)
 	if err != nil {
 		return res, err
 	}
 	res.Applied = &applied
+	// The worktree is ours now; an applied sync already stamped it, but a claim
+	// here keeps the noop path and the applied path identical from the outside.
+	if err := o.claim(ctx, remotePath, this, res); err != nil {
+		return res, err
+	}
 	return res, nil
+}
+
+// claim records this checkout as the owner of the remote worktree. Nothing is
+// claimed for a dry run, and a caller that supplies no Claimer (an older client,
+// or a test that does not care) is simply skipped.
+func (o SyncOptions) claim(ctx context.Context, remotePath string, this Owner, res SyncResult) error {
+	if o.Claimer == nil || o.Source == "" || o.DryRun {
+		return nil
+	}
+	if err := o.Claimer.Claim(ctx, remotePath, this); err != nil {
+		return err
+	}
+	res.Owner = this
+	return nil
 }
 
 // classifyPaths compares the two snapshots path by path and returns the ones a
@@ -559,6 +611,15 @@ func localIdentity(dir string) (head, branch, origin string, err error) {
 func mustReadFile(path string) []byte {
 	b, _ := os.ReadFile(path)
 	return b
+}
+
+// remotePathOf is the path an error message should name: the one the server
+// resolved when it answered.
+func remotePathOf(remote Facts, fallback string) string {
+	if p := strings.TrimSpace(remote.Path); p != "" {
+		return p
+	}
+	return fallback
 }
 
 // snapshotCommit writes the local working tree as a commit parented on HEAD, so

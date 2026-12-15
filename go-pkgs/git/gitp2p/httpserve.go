@@ -3,6 +3,7 @@ package gitp2p
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -103,12 +104,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the git protocol endpoints need the git directory. The worktree handlers
 	// resolve the path themselves: they only learn which user to expand "~" for
 	// after reading their request body.
-	if kind == endpointSync || kind == endpointFacts || kind == endpointInit {
+	if kind == endpointSync || kind == endpointFacts || kind == endpointInit || kind == endpointClaim {
 		switch kind {
 		case endpointFacts:
 			h.serveFacts(w, r, encoded)
 		case endpointInit:
 			h.serveInit(w, r, encoded)
+		case endpointClaim:
+			h.serveClaim(w, r, encoded)
 		default:
 			h.serveSync(w, r, encoded)
 		}
@@ -306,6 +309,74 @@ func (h *handler) serveCacheFetch(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"cache": cache})
 }
 
+// serveClaim records which checkout owns a worktree. It is how a sync that
+// changes nothing still claims the target, and how a second agent learns the
+// worktree is taken.
+func (h *handler) serveClaim(w http.ResponseWriter, r *http.Request, encoded string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Owner
+		User string `json:"user,omitempty"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "invalid claim request: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Source) == "" {
+		http.Error(w, "a claim needs a source path", http.StatusBadRequest)
+		return
+	}
+	dir, err := h.resolveWorktreeAs(encoded, req.User)
+	if err != nil {
+		writeResolveError(w, err)
+		return
+	}
+	unlock, acquired := lockCheckout(dir)
+	if !acquired {
+		http.Error(w, "another sync is already running on this checkout", http.StatusConflict)
+		return
+	}
+	defer unlock()
+
+	gitDir, err := AbsGitDir(dir)
+	if err != nil {
+		writeResolveError(w, fmt.Errorf("%s is not a git checkout", dir))
+		return
+	}
+	this := Owner{Source: req.Source, Host: req.Host, User: req.User}
+	if err := CheckOwner(gitDir, dir, this); err != nil {
+		writeMappingError(w, err)
+		return
+	}
+	if err := WriteOwner(gitDir, this); err != nil {
+		http.Error(w, "record mapping: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"owner": ReadOwner(gitDir)})
+}
+
+// writeMappingError answers 409 with the owner details, so the client can print
+// who holds the worktree instead of a bare "already in use".
+func writeMappingError(w http.ResponseWriter, err error) {
+	var me *MappingError
+	if !errors.As(err, &me) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error":  "mapped to another checkout",
+		"remote": me.Remote,
+		"owner":  me.Owner,
+		"this":   me.This,
+	})
+}
+
 // serveInit turns an empty or missing path into a worktree of a cache repository.
 func (h *handler) serveInit(w http.ResponseWriter, r *http.Request, encoded string) {
 	if r.Method != http.MethodPost {
@@ -425,8 +496,22 @@ func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, encoded stri
 		return
 	}
 	defer unlock()
+
+	// Ownership check under the lock: the client checked too, but only here is
+	// the answer authoritative (a concurrent sync may have recorded its claim in
+	// between). Force never overrides someone else's claim.
+	gitDir, gitDirErr := AbsGitDir(dir)
+	if gitDirErr == nil && (meta.Source != "" || meta.Host != "") {
+		if err := CheckOwner(gitDir, dir, Owner{Source: meta.Source, Host: meta.Host, User: meta.User}); err != nil {
+			writeMappingError(w, err)
+			return
+		}
+	}
+
 	opts.Dir = dir
 	opts.User = meta.User
+	opts.Source = meta.Source
+	opts.Host = meta.Host
 	opts.Target = strings.TrimSpace(meta.Target)
 	opts.Snapshot = strings.TrimSpace(meta.Snapshot)
 	opts.Ignored = meta.Ignored
@@ -504,6 +589,7 @@ const (
 	endpointSync
 	endpointFacts
 	endpointInit
+	endpointClaim
 )
 
 // splitEndpoint returns the repository segment and which step was requested.
@@ -527,6 +613,8 @@ func splitEndpoint(path string) (encoded string, kind endpointKind, ok bool) {
 		return segs[len(segs)-2], endpointFacts, true
 	case "init":
 		return segs[len(segs)-2], endpointInit, true
+	case "claim":
+		return segs[len(segs)-2], endpointClaim, true
 	default:
 		return "", 0, false
 	}

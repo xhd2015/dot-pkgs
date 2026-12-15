@@ -536,3 +536,246 @@ func TestApplyHandsOwnershipBack(t *testing.T) {
 	// A user that does not exist is ignored rather than failing the apply.
 	handBackOwnership(ApplyOptions{Dir: remote, User: "no-such-user-gitp2p"})
 }
+
+// TestOwnerRecordedAndEnforced is the collision guard: a worktree remembers which
+// checkout synced into it, and a different one is refused — force included.
+func TestOwnerRecordedAndEnforced(t *testing.T) {
+	local, remote := pair(t)
+	up := &dirUploader{dir: remote}
+	opts := syncOpts(local, remote, up)
+	opts.Claimer = &dirClaimer{dir: remote}
+	opts.Source = "/Users/a/src/repo"
+	opts.Host = "mac-a"
+
+	res, err := Sync(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("first sync: %v", err)
+	}
+	if res.Owner.Source != "/Users/a/src/repo" {
+		t.Fatalf("owner = %+v", res.Owner)
+	}
+
+	// The claim is on the worktree's own git dir.
+	gitDir, err := AbsGitDir(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := ReadOwner(gitDir)
+	if owner == nil || owner.Source != "/Users/a/src/repo" || owner.Host != "mac-a" {
+		t.Fatalf("recorded owner = %+v", owner)
+	}
+
+	// Same checkout again: fine.
+	if _, err := Sync(context.Background(), opts); err != nil {
+		t.Fatalf("second sync from the same checkout: %v", err)
+	}
+
+	// Another checkout, same machine: refused, and the remote is untouched.
+	before := statusPorcelain(t, remote)
+	other := syncOpts(local, remote, &dirUploader{dir: remote})
+	other.Claimer = &dirClaimer{dir: remote}
+	other.Source = "/Users/a/src/other"
+	other.Host = "mac-a"
+	other.Force = true // force must not bypass the claim
+	_, err = Sync(context.Background(), other)
+	me, ok := err.(*MappingError)
+	if !ok {
+		t.Fatalf("error = %T %v, want *MappingError", err, err)
+	}
+	if me.Owner.Source != "/Users/a/src/repo" || me.This.Source != "/Users/a/src/other" {
+		t.Fatalf("mapping error = %+v", me)
+	}
+	if got := statusPorcelain(t, remote); got != before {
+		t.Fatalf("remote changed on a mapping conflict: %q -> %q", before, got)
+	}
+
+	// Same path from another machine: also refused.
+	otherHost := syncOpts(local, remote, &dirUploader{dir: remote})
+	otherHost.Claimer = &dirClaimer{dir: remote}
+	otherHost.Source = "/Users/a/src/repo"
+	otherHost.Host = "mac-b"
+	if _, err := Sync(context.Background(), otherHost); err == nil {
+		t.Fatal("a different host must not take over the worktree")
+	}
+}
+
+// TestOwnerRecordedOnTheRemoteByTheServer: the record is written server-side, so
+// a client that never checks still cannot clobber another checkout.
+func TestOwnerRecordedOnTheRemoteByTheServer(t *testing.T) {
+	local, remote := pair(t)
+	srv := newHandler(t, filepath.Dir(remote))
+	// The real handler builds a bundle, so drive it through the same pieces Sync
+	// uses: address the server with a SyncRequest carrying the identity.
+	body, target, snapshot := syncRequest(t, local, remote)
+	req := SyncRequest{Repo: remote, Target: target, Snapshot: snapshot,
+		Ignored: DefaultExcludes(), Source: "/Users/a/src/repo", Host: "mac-a"}
+	res, out := postSync(t, srv.URL, remote, body, req)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d body = %s", res.StatusCode, out)
+	}
+	gitDir, err := AbsGitDir(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner := ReadOwner(gitDir); owner == nil || owner.Source != "/Users/a/src/repo" {
+		t.Fatalf("owner = %+v", owner)
+	}
+	// A second request from another checkout is refused with the owner details.
+	writeFile(t, local, "mod.txt", "another checkout would send this\n")
+	body2, target2, snapshot2 := syncRequest(t, local, remote)
+	req2 := SyncRequest{Repo: remote, Target: target2, Snapshot: snapshot2,
+		Ignored: DefaultExcludes(), Source: "/Users/a/src/other", Host: "mac-a"}
+	res2, out2 := postSync(t, srv.URL, remote, body2, req2)
+	if res2.StatusCode != http.StatusConflict {
+		t.Fatalf("status = %d body = %s, want 409", res2.StatusCode, out2)
+	}
+	if !strings.Contains(out2, "/Users/a/src/repo") {
+		t.Fatalf("409 body does not name the owner: %s", out2)
+	}
+}
+
+// TestFactsReportTheOwner: status can tell who holds a worktree without syncing.
+func TestFactsReportTheOwner(t *testing.T) {
+	local, remote := pair(t)
+	if got := probeDir(t, remote, FactsRequest{Mode: IgnoreUnion}); got.Mapping != nil {
+		t.Fatalf("a fresh clone reported an owner: %+v", got.Mapping)
+	}
+	gitDir, err := AbsGitDir(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteOwner(gitDir, Owner{Source: "/Users/a/src/repo", Host: "mac-a", User: "modern-go"}); err != nil {
+		t.Fatal(err)
+	}
+	got := probeDir(t, remote, FactsRequest{Mode: IgnoreUnion})
+	if got.Mapping == nil || got.Mapping.Source != "/Users/a/src/repo" {
+		t.Fatalf("facts mapping = %+v", got.Mapping)
+	}
+	if got.GitDir == "" {
+		t.Fatal("facts did not report the git dir")
+	}
+	_ = local
+}
+
+// TestToplevelIsTheWorktreeRoot: one checkout per worktree is what keeps two
+// agents apart, so --local has to resolve to the worktree, not the repository.
+func TestToplevelIsTheWorktreeRoot(t *testing.T) {
+	local, _ := pair(t)
+	top, err := Toplevel(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want, _ := filepath.EvalSymlinks(local); top != want {
+		t.Fatalf("Toplevel = %q, want %q", top, want)
+	}
+	sub := filepath.Join(local, "nested", "deep")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	top2, err := Toplevel(sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if top2 != top {
+		t.Fatalf("Toplevel(sub) = %q, want %q", top2, top)
+	}
+	// A second worktree of the same repository is a different checkout.
+	other := filepath.Join(t.TempDir(), "wt")
+	gitT(t, local, "worktree", "add", "-q", other, "HEAD")
+	topOther, err := Toplevel(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if topOther == top {
+		t.Fatal("two worktrees must not share a toplevel")
+	}
+	// Outside any checkout it is an error, not a silent fallback.
+	if _, err := Toplevel(t.TempDir()); err == nil {
+		t.Fatal("expected an error outside a git checkout")
+	}
+}
+
+// TestOwnerMatches covers the small rules of the comparison.
+func TestOwnerMatches(t *testing.T) {
+	o := &Owner{Source: "/a", Host: "h1"}
+	if !o.Matches("/a", "h1") {
+		t.Fatal("same source and host must match")
+	}
+	if o.Matches("/b", "h1") {
+		t.Fatal("different source must not match")
+	}
+	if o.Matches("/a", "h2") {
+		t.Fatal("different host must not match")
+	}
+	// A record from before hosts were recorded still matches on the path.
+	legacy := &Owner{Source: "/a"}
+	if !legacy.Matches("/a", "h2") {
+		t.Fatal("a record without a host must match on the path")
+	}
+	var none *Owner
+	if !none.Matches("/anything", "h") {
+		t.Fatal("no record means free")
+	}
+}
+
+// TestClaimEndpoint: /claim records the owner, and a different checkout gets 409
+// with the details — the same contract the sync endpoint enforces.
+func TestClaimEndpoint(t *testing.T) {
+	local, remote := pair(t)
+	srv := newHandler(t, filepath.Dir(remote))
+
+	post := func(source, host string) (int, string) {
+		body, err := json.Marshal(map[string]string{"source": source, "host": host})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := httpPostJSON(srv.URL+"/api/gitp2p/"+EncodeRepo(remote)+"/claim", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(out)
+	}
+
+	if code, out := post("/Users/a/src/repo", "mac-a"); code != http.StatusOK {
+		t.Fatalf("claim = %d %s", code, out)
+	}
+	gitDir, err := AbsGitDir(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner := ReadOwner(gitDir); owner == nil || owner.Source != "/Users/a/src/repo" {
+		t.Fatalf("owner = %+v", owner)
+	}
+	// Same checkout again is a no-op, not an error.
+	if code, out := post("/Users/a/src/repo", "mac-a"); code != http.StatusOK {
+		t.Fatalf("re-claim = %d %s", code, out)
+	}
+	// Another checkout is refused and the record is untouched.
+	code, out := post("/Users/a/src/other", "mac-a")
+	if code != http.StatusConflict {
+		t.Fatalf("claim by another checkout = %d %s, want 409", code, out)
+	}
+	if !strings.Contains(out, "/Users/a/src/repo") {
+		t.Fatalf("409 body must name the owner: %s", out)
+	}
+	if owner := ReadOwner(gitDir); owner.Source != "/Users/a/src/repo" {
+		t.Fatalf("owner changed: %+v", owner)
+	}
+	_ = local
+}
+
+// TestClaimNeedsASource keeps the endpoint honest.
+func TestClaimNeedsASource(t *testing.T) {
+	_, remote := pair(t)
+	srv := newHandler(t, filepath.Dir(remote))
+	resp, err := httpPostJSON(srv.URL+"/api/gitp2p/"+EncodeRepo(remote)+"/claim", []byte(`{"host":"h"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+}

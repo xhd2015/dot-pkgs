@@ -32,6 +32,10 @@ type ApplyOptions struct {
 	NoBackup bool
 	// Timeout bounds each git invocation (0 means DefaultGitTimeout).
 	Timeout time.Duration
+	// Source and Host identify the checkout that is applying. The claim is
+	// recorded on the worktree so another checkout is refused next time.
+	Source string
+	Host   string
 	// User owns the checkout afterwards. The server applies as root, so without
 	// this the working tree and the worktree's git dir (FETCH_HEAD, index, logs)
 	// are left root-owned and the user cannot run git or edit a file there.
@@ -229,7 +233,22 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	}
 	res.Ms = time.Since(start).Milliseconds()
 	handBackOwnership(o)
+	recordOwner(o)
 	return res, nil
+}
+
+// recordOwner stamps the worktree with the checkout that just synced into it.
+// Best effort: a checkout that refuses the write is not a reason to fail a sync
+// that already landed.
+func recordOwner(o ApplyOptions) {
+	if o.Source == "" {
+		return
+	}
+	gitDir, err := AbsGitDir(o.Dir)
+	if err != nil {
+		return
+	}
+	_ = WriteOwner(gitDir, Owner{Source: o.Source, Host: o.Host, User: o.User})
 }
 
 // handBackOwnership gives the checkout back to the user it belongs to. The apply
