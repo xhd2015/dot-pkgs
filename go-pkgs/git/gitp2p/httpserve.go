@@ -426,6 +426,7 @@ func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, encoded stri
 	}
 	defer unlock()
 	opts.Dir = dir
+	opts.User = meta.User
 	opts.Target = strings.TrimSpace(meta.Target)
 	opts.Snapshot = strings.TrimSpace(meta.Snapshot)
 	opts.Ignored = meta.Ignored

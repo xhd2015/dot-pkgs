@@ -505,3 +505,34 @@ func writeBundleOf(t *testing.T, dir, sha string) string {
 	gitT(t, dir, "bundle", "create", path, "refs/gitp2p/test")
 	return path
 }
+
+// TestApplyHandsOwnershipBack: the server applies as root, so a checkout it
+// touched must be given back to the user before the request returns. Without a
+// user nothing changes, which is what keeps local tests unaffected.
+func TestApplyHandsOwnershipBack(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "mod.txt", "changed\n")
+	up := &dirUploader{dir: remote}
+	res, err := Sync(context.Background(), syncOpts(local, remote, up))
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if res.Action == "noop" {
+		t.Fatalf("expected work to be applied, got %q", res.Action)
+	}
+	// No user: ownership must be left exactly as it was.
+	before, err := os.Stat(filepath.Join(remote, "mod.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handBackOwnership(ApplyOptions{Dir: remote})
+	after, err := os.Stat(filepath.Join(remote, "mod.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Mode() != after.Mode() {
+		t.Fatalf("mode changed without a user: %v -> %v", before.Mode(), after.Mode())
+	}
+	// A user that does not exist is ignored rather than failing the apply.
+	handBackOwnership(ApplyOptions{Dir: remote, User: "no-such-user-gitp2p"})
+}

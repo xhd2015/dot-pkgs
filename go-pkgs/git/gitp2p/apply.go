@@ -32,6 +32,10 @@ type ApplyOptions struct {
 	NoBackup bool
 	// Timeout bounds each git invocation (0 means DefaultGitTimeout).
 	Timeout time.Duration
+	// User owns the checkout afterwards. The server applies as root, so without
+	// this the working tree and the worktree's git dir (FETCH_HEAD, index, logs)
+	// are left root-owned and the user cannot run git or edit a file there.
+	User string
 }
 
 // Discarded records what a forced sync destroyed, so it can be reported.
@@ -224,7 +228,21 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		return res, fmt.Errorf("apply: record last sync: %w", err)
 	}
 	res.Ms = time.Since(start).Milliseconds()
+	handBackOwnership(o)
 	return res, nil
+}
+
+// handBackOwnership gives the checkout back to the user it belongs to. The apply
+// itself ran as the server's user (root), so both the working tree and the
+// per-worktree git dir would otherwise stay unwritable for them.
+func handBackOwnership(o ApplyOptions) {
+	if o.User == "" {
+		return
+	}
+	chownTree(o.Dir, o.User)
+	if admin := worktreeAdminDir(o.Dir); admin != "" {
+		chownTree(admin, o.User)
+	}
 }
 
 // forceRemovals lists the untracked paths a forced sync must delete: everything

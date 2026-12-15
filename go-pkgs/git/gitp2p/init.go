@@ -505,7 +505,8 @@ func makeGroupWritable(root string) {
 		}
 		mode := info.Mode().Perm()
 		if d.IsDir() {
-			_ = os.Chmod(p, mode|0o770)
+			// Keep setgid so objects created later inherit the shared group.
+			_ = os.Chmod(p, mode|0o2770)
 			return nil
 		}
 		_ = os.Chmod(p, mode|0o660)
