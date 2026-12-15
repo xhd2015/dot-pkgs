@@ -1075,3 +1075,75 @@ func initBareCacheWithCommit(t *testing.T) string {
 	gitT(t, cache, "symbolic-ref", "HEAD", "refs/heads/master")
 	return cache
 }
+
+// TestSyncCreatesParentOverNestedChildren is the end-to-end nesting case: the
+// target holds a child checkout, a forced sync turns it into the parent without
+// disturbing the child.
+func TestSyncCreatesParentOverNestedChildren(t *testing.T) {
+	local, remote := pair(t)
+	// The remote is not a checkout but a directory holding one.
+	parentTarget := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(parentTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base, err := os.MkdirTemp(t.TempDir(), "clone-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, local, "clone", "-q", local, base)
+
+	// Facts for a not-a-checkout path, an initialiser that creates worktrees of
+	// the local repository's commit.
+	opts := SyncOptions{
+		Local:    local,
+		Remote:   parentTarget,
+		Facts:    fakeFacts{dir: parentTarget},
+		Fetcher:  localFetcher{dir: parentTarget},
+		Uploader: &dirUploader{dir: parentTarget},
+		Force:    true,
+	}
+	init := &nestTestInitializer{t: t, source: local, gitDir: remote}
+	opts.Initializer = init
+	writeFile(t, local, "mod.txt", "changed\n")
+
+	// Seed the target with a nested checkout, as a real workspace has.
+	child := filepath.Join(parentTarget, "external", "dep")
+	if err := os.MkdirAll(filepath.Dir(child), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, local, "clone", "-q", local, child)
+
+	res, err := Sync(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("sync over a nested directory: %v", err)
+	}
+	if res.Init == nil {
+		t.Fatal("no init report: the parent worktree was not created")
+	}
+	if !isCheckout(parentTarget) {
+		t.Fatal("the parent is not a checkout")
+	}
+	if !isCheckout(child) {
+		t.Fatal("the nested child was lost")
+	}
+}
+
+// nestTestInitializer creates a worktree of source at the requested target, which
+// is what the server's /init does; the cache is a plain repository beside it.
+type nestTestInitializer struct {
+	t      *testing.T
+	source string
+	gitDir string
+}
+
+func (n *nestTestInitializer) LookupCache(ctx context.Context, req CacheRequest) (CacheInfo, error) {
+	return CacheInfo{Cache: n.source, HasCommit: true}, nil
+}
+
+func (n *nestTestInitializer) PushCache(ctx context.Context, cache string, bundle []byte) error {
+	return nil
+}
+
+func (n *nestTestInitializer) InitWorktree(ctx context.Context, req InitRequest) (InitResult, error) {
+	return EnsureWorktree(n.source, req)
+}

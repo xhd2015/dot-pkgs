@@ -272,7 +272,29 @@ func forceRemovals(dir string, ignored []string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return filterNotIn(untracked, normalizeExcludes(ignored)), nil
+	// A nested checkout is another worktree, not a stray file: a forced sync must
+	// not delete one (its directory is not empty either, but the point is that it
+	// is not ours to remove).
+	nested := nestedCheckouts(dir)
+	var keep []string
+	for _, p := range filterNotIn(untracked, normalizeExcludes(ignored)) {
+		if inAnyDir(p, nested) {
+			continue
+		}
+		keep = append(keep, p)
+	}
+	return keep, nil
+}
+
+// inAnyDir reports whether path lies inside (or is) one of the directories.
+func inAnyDir(path string, dirs []string) bool {
+	for _, d := range dirs {
+		d = strings.TrimSuffix(d, "/")
+		if path == d || strings.HasPrefix(path, d+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // dropStaleSnapshotFiles removes paths that the previous sync created and the new

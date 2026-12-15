@@ -234,12 +234,17 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	// worktree of the cached repository for this origin.
 	if state := remote.State; state != "" && state != StatePathRepo {
 		if state == StatePathNotEmpty {
-			return res, &ConflictError{
-				Reason: fmt.Sprintf("remote path is not a git checkout: %s", remote.Path),
-				Detail: []string{
-					"something else already lives there (a parent directory of another worktree, for instance)",
-					"pick another target with --remote <path>",
-				},
+			// A directory holding nothing but nested checkouts is a parent
+			// worktree about to be created over them; the server decides, so a
+			// forced sync asks it. Anything else stays a refusal.
+			if !o.Force {
+				return res, &ConflictError{
+					Reason: fmt.Sprintf("remote path is not a git checkout: %s", remote.Path),
+					Detail: []string{
+						"something else already lives there (a parent directory of another worktree, for instance)",
+						"pick another target with --remote <path>",
+					},
+				}
 			}
 		}
 		if !o.Force {

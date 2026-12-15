@@ -75,7 +75,11 @@ func TakeSnapshot(dir string, o SnapshotOptions) (Snapshot, error) {
 	defer os.Remove(idxPath)
 	env := map[string]string{"GIT_INDEX_FILE": idxPath}
 
-	tree, err := filteredTree(dir, env, "HEAD", o.excludes(), true, o.IncludeIgnored)
+	// Nested checkouts are other worktrees, never content of this one: they stay
+	// out of the snapshot in every ignore mode, on both sides, whether or not the
+	// repository gitignores them.
+	entries := append(normalizeExcludes(o.excludes()), nestedCheckouts(dir)...)
+	tree, err := filteredTree(dir, env, "HEAD", entries, true, o.IncludeIgnored)
 	if err != nil {
 		return s, err
 	}
