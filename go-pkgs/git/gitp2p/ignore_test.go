@@ -294,3 +294,37 @@ func jsonDecode(r io.Reader, v any) error { return json.NewDecoder(r).Decode(v) 
 func httpPostJSON(url string, body []byte) (*http.Response, error) {
 	return http.Post(url, "application/json", bytes.NewReader(body))
 }
+
+// TestNestedRepositoryUnderExcludedDirIsDropped guards the case that broke a
+// forced sync on a real checkout: a nested repository inside an ignored
+// directory is a gitlink once staged, so it is invisible to `ls-files --others`
+// yet does end up in the snapshot unless exclusions are applied to the index.
+func TestNestedRepositoryUnderExcludedDirIsDropped(t *testing.T) {
+	dir := initRepo(t)
+	writeIgnore(t, dir, "external/")
+	// A nested repository: git stages it as a gitlink.
+	nested := filepath.Join(dir, "external", "dep")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, nested, "init", "-q", ".")
+	gitT(t, nested, "config", "user.email", "t@example.com")
+	gitT(t, nested, "config", "user.name", "t")
+	writeFile(t, nested, "file.txt", "nested\n")
+	gitT(t, nested, "add", "-A")
+	gitT(t, nested, "commit", "-q", "-m", "nested")
+
+	for _, force := range []bool{false, true} {
+		snap, err := TakeSnapshot(dir, SnapshotOptions{Excludes: []string{"external/"}, IncludeIgnored: force})
+		if err != nil {
+			t.Fatalf("force=%v: %v", force, err)
+		}
+		files := gitT(t, dir, "ls-tree", "-r", "--name-only", snap.Tree)
+		if strings.Contains(files, "external/dep") {
+			t.Fatalf("force=%v: nested repository leaked into the snapshot:\n%s", force, files)
+		}
+		if snap.Dirty != 0 {
+			t.Fatalf("force=%v: dirty = %d, want 0 (%+v)", force, snap.Dirty, snap.Paths)
+		}
+	}
+}

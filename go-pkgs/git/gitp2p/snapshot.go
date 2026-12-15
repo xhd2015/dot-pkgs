@@ -75,14 +75,7 @@ func TakeSnapshot(dir string, o SnapshotOptions) (Snapshot, error) {
 	defer os.Remove(idxPath)
 	env := map[string]string{"GIT_INDEX_FILE": idxPath}
 
-	// Which paths to leave out: only the *untracked* ones covered by an
-	// exclusion entry. A committed file inside artifacts/ is real content and
-	// must travel with the snapshot.
-	drop, err := dropPaths(dir, o.excludes())
-	if err != nil {
-		return s, err
-	}
-	tree, err := filteredTree(dir, env, "HEAD", drop, true, o.IncludeIgnored)
+	tree, err := filteredTree(dir, env, "HEAD", o.excludes(), true, o.IncludeIgnored)
 	if err != nil {
 		return s, err
 	}
@@ -104,21 +97,6 @@ func SnapshotTree(dir, rev string, _ []string) (string, error) {
 	return headTree(dir, rev)
 }
 
-// dropPaths lists the untracked paths covered by the exclusion entries. Only
-// untracked paths are dropped: committed files are content even when they live
-// under an excluded directory.
-func dropPaths(dir string, entries []string) ([]string, error) {
-	entries = normalizeExcludes(entries)
-	if len(entries) == 0 {
-		return nil, nil
-	}
-	untracked, err := untrackedPaths(dir)
-	if err != nil {
-		return nil, err
-	}
-	return filterIn(untracked, entries), nil
-}
-
 // untrackedPaths lists every untracked path, ignored ones included: whether an
 // ignored file takes part is decided by the exclusion set, not by this checkout.
 func untrackedPaths(dir string) ([]string, error) {
@@ -135,20 +113,30 @@ func untrackedPaths(dir string) ([]string, error) {
 	return paths, nil
 }
 
-// filteredTree stages rev (and optionally the working tree), removes the given
-// paths from the index and returns the resulting tree id.
-func filteredTree(dir string, env map[string]string, rev string, drop []string, withWorktree, includeIgnored bool) (string, error) {
+// filteredTree stages rev (and optionally the working tree), removes the staged
+// paths covered by the exclusion entries and returns the resulting tree id.
+//
+// The exclusion is applied to index entries rather than to `ls-files --others`:
+// nested repositories show up as gitlinks only once staged, and committed
+// content (even inside an excluded directory) must never be dropped.
+func filteredTree(dir string, env map[string]string, rev string, entries []string, withWorktree, includeIgnored bool) (string, error) {
 	if _, err := gitOutputEnv(dir, env, "read-tree", rev); err != nil {
 		return "", fmt.Errorf("gitp2p: read-tree %s: %w", rev, err)
 	}
 	if withWorktree {
 		args := []string{"add", "-A"}
 		if includeIgnored {
-			args = append(args, "--force")
+			// --ignore-errors lets a nested repository without commits be skipped
+			// instead of aborting the whole snapshot.
+			args = append(args, "--force", "--ignore-errors")
 		}
 		if _, err := gitOutputEnv(dir, env, args...); err != nil {
 			return "", fmt.Errorf("gitp2p: stage worktree: %w", err)
 		}
+	}
+	drop, err := stagedDrop(dir, env, rev, normalizeExcludes(entries))
+	if err != nil {
+		return "", err
 	}
 	if len(drop) > 0 {
 		// --force-remove takes NUL-separated paths on stdin, which keeps spaces
@@ -163,6 +151,50 @@ func filteredTree(dir string, env map[string]string, rev string, drop []string, 
 		return "", fmt.Errorf("gitp2p: write-tree: %w", err)
 	}
 	return strings.TrimSpace(tree), nil
+}
+
+// stagedDrop lists the staged paths covered by an exclusion entry that are not
+// part of rev's tree: those are exactly the untracked additions to leave out.
+func stagedDrop(dir string, env map[string]string, rev string, entries []string) ([]string, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	head, err := treeEntries(dir, rev)
+	if err != nil {
+		return nil, err
+	}
+	out, err := gitOutputEnv(dir, env, "ls-files", "-z", "--cached")
+	if err != nil {
+		return nil, fmt.Errorf("gitp2p: list index: %w", err)
+	}
+	var drop []string
+	for _, p := range strings.Split(out, "\x00") {
+		if p == "" {
+			continue
+		}
+		if _, tracked := head[p]; tracked {
+			continue
+		}
+		if matchesE(p, entries) {
+			drop = append(drop, p)
+		}
+	}
+	return drop, nil
+}
+
+// treeEntries lists the file paths of a commit-ish.
+func treeEntries(dir, rev string) (map[string]struct{}, error) {
+	out, err := gitOutput(dir, "ls-tree", "-r", "-z", "--name-only", rev)
+	if err != nil {
+		return nil, fmt.Errorf("gitp2p: list %s: %w", rev, err)
+	}
+	paths := map[string]struct{}{}
+	for _, p := range strings.Split(out, "\x00") {
+		if p != "" {
+			paths[p] = struct{}{}
+		}
+	}
+	return paths, nil
 }
 
 // gitInputEnv runs git with the given stdin and extra environment.
