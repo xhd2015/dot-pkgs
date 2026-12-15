@@ -416,18 +416,41 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 		return res, fmt.Errorf("gitp2p: commit %s is not in the cache %s", short(req.Commit), cacheDir)
 	}
 
+	// Finish any interrupted nesting before looking at the target.
+	RecoverNested(req.Target)
+
 	if _, err := os.Stat(req.Target); err == nil {
 		entries, readErr := os.ReadDir(req.Target)
 		if readErr != nil {
 			return res, readErr
 		}
 		if len(entries) > 0 {
-			if !isCheckout(req.Target) {
+			if isCheckout(req.Target) {
+				// Already a checkout: nothing to do, the caller continues with a
+				// normal sync.
+				res.Created = false
+				return res, nil
+			}
+			// A directory holding only nested checkouts is a parent about to be
+			// created over them; anything else is the user's own data.
+			if !nestable(req.Target) {
 				return res, fmt.Errorf("gitp2p: %s exists and is not a git checkout (%d entries); refusing to initialise over it", req.Target, len(entries))
 			}
-			// Already a checkout: nothing to do, the caller continues with a
-			// normal sync.
-			res.Created = false
+			nested, err := createNestedWorktree(cacheDir, req.Target, req.Commit, req.Branch)
+			if err != nil {
+				return res, err
+			}
+			res.Created = nested.Created
+			res.Detached = nested.Detached
+			res.Warning = nested.Warning
+			if nested.Detached {
+				res.Branch = ""
+			}
+			chownTree(req.Target, req.User)
+			if admin := worktreeAdminDir(req.Target); admin != "" {
+				chownTree(admin, req.User)
+			}
+			makeGroupWritable(cacheDir)
 			return res, nil
 		}
 	}

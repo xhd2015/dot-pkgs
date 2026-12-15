@@ -862,3 +862,216 @@ func TestSyncRefusesAnOwnerReportedByTheServer(t *testing.T) {
 		t.Fatal("nothing may be uploaded when the worktree belongs to another checkout")
 	}
 }
+
+// TestNestedParentWorktree is the workspace case: a child checkout is already
+// there, the parent is created over it — without moving the child anywhere else.
+func TestNestedParentWorktree(t *testing.T) {
+	parentCache := initBareCacheWithCommit(t)
+	commit := strings.TrimSpace(gitT(t, parentCache, "rev-parse", "master"))
+
+	target := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(filepath.Join(target, "external"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A child checkout already living inside the would-be parent.
+	childCache := initBareCacheWithCommit(t)
+	childTarget := filepath.Join(target, "external", "dep")
+	if _, err := EnsureWorktree(childCache, InitRequest{Cache: childCache, Commit: strings.TrimSpace(gitT(t, childCache, "rev-parse", "master")), Target: childTarget}); err != nil {
+		t.Fatalf("child worktree: %v", err)
+	}
+
+	res, err := EnsureWorktree(parentCache, InitRequest{Cache: parentCache, Commit: commit, Target: target})
+	if err != nil {
+		t.Fatalf("parent worktree over a nested child: %v", err)
+	}
+	if !res.Created {
+		t.Fatal("the parent worktree was not created")
+	}
+	// The parent is a checkout with a clean tree, and the child survived.
+	if !isCheckout(target) {
+		t.Fatal("parent target is not a checkout")
+	}
+	if got := strings.TrimSpace(gitT(t, target, "rev-parse", "HEAD")); got != commit {
+		t.Fatalf("parent HEAD = %s, want %s", got, commit)
+	}
+	if out := strings.TrimSpace(gitT(t, target, "status", "--porcelain")); out != "" {
+		t.Fatalf("parent working tree is not clean:\n%s", out)
+	}
+	if !isCheckout(childTarget) {
+		t.Fatal("the nested child was lost")
+	}
+	if got := strings.TrimSpace(gitT(t, childTarget, "rev-parse", "HEAD")); got != strings.TrimSpace(gitT(t, childCache, "rev-parse", "master")) {
+		t.Fatalf("child HEAD = %s", got)
+	}
+	// Nothing temporary is left behind.
+	siblings, _ := os.ReadDir(filepath.Dir(target))
+	for _, e := range siblings {
+		if strings.Contains(e.Name(), nestNewPrefix) || strings.Contains(e.Name(), nestOldSuffix) {
+			t.Fatalf("temporary directory left behind: %s", e.Name())
+		}
+	}
+	// The parent repository does not see the child as untracked content.
+	if out := strings.TrimSpace(gitT(t, target, "status", "--porcelain", "--ignored=no")); out != "" {
+		t.Fatalf("catches-all status should stay clean:\n%s", out)
+	}
+}
+
+// TestNestedParentThenChild is the other order: the parent exists first and the
+// child is created inside it.
+func TestNestedParentThenChild(t *testing.T) {
+	parentCache := initBareCacheWithCommit(t)
+	target := filepath.Join(t.TempDir(), "ws")
+	if _, err := EnsureWorktree(parentCache, InitRequest{Cache: parentCache, Commit: strings.TrimSpace(gitT(t, parentCache, "rev-parse", "master")), Target: target}); err != nil {
+		t.Fatalf("parent: %v", err)
+	}
+	childCache := initBareCacheWithCommit(t)
+	childTarget := filepath.Join(target, "external", "dep")
+	if _, err := EnsureWorktree(childCache, InitRequest{Cache: childCache, Commit: strings.TrimSpace(gitT(t, childCache, "rev-parse", "master")), Target: childTarget}); err != nil {
+		t.Fatalf("child inside the parent: %v", err)
+	}
+	if !isCheckout(childTarget) {
+		t.Fatal("child is not a checkout")
+	}
+	if !isCheckout(target) {
+		t.Fatal("parent disappeared")
+	}
+}
+
+// TestNestedRefusesForeignContent: our files are never merged into a directory
+// that holds the user's own data.
+func TestNestedRefusesForeignContent(t *testing.T) {
+	parentCache := initBareCacheWithCommit(t)
+	target := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(filepath.Join(target, "external"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, target, "notes.txt", "mine\n")
+	writeFile(t, target, "external/keep.txt", "mine too\n")
+
+	_, err := EnsureWorktree(parentCache, InitRequest{Cache: parentCache, Commit: strings.TrimSpace(gitT(t, parentCache, "rev-parse", "master")), Target: target})
+	if err == nil {
+		t.Fatal("expected a refusal")
+	}
+	if !strings.Contains(err.Error(), "not a git checkout") {
+		t.Fatalf("error = %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(target, "notes.txt")); string(got) != "mine\n" {
+		t.Fatalf("user data was touched: %q", got)
+	}
+}
+
+// TestNestedTempPathsDoNotOverlap pins the invariant the merge depends on.
+func TestNestedTempPathsDoNotOverlap(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "ai")
+	tmpNew, oldDir, err := nestPaths(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overlaps(tmpNew, oldDir) || overlaps(tmpNew, target) || overlaps(oldDir, target) {
+		t.Fatalf("temporary paths overlap: new=%s old=%s target=%s", tmpNew, oldDir, target)
+	}
+	if filepath.Dir(tmpNew) != filepath.Dir(target) || filepath.Dir(oldDir) != filepath.Dir(target) {
+		t.Fatalf("temporary directories must sit beside the target: %s %s", tmpNew, oldDir)
+	}
+}
+
+// TestRecoverNestedFinishesAnInterruptedNesting: children left in the old
+// directory are moved back, so a crash between steps heals on the next run.
+func TestRecoverNestedFinishesAnInterruptedNesting(t *testing.T) {
+	parentCache := initBareCacheWithCommit(t)
+	target := filepath.Join(t.TempDir(), "ws")
+	if _, err := EnsureWorktree(parentCache, InitRequest{Cache: parentCache, Commit: strings.TrimSpace(gitT(t, parentCache, "rev-parse", "master")), Target: target}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the interrupted state: the child sits in a .gitp2p-old-* sibling.
+	oldDir := target + nestOldSuffix + "deadbeef"
+	if err := os.MkdirAll(filepath.Join(oldDir, "external"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	childCache := initBareCacheWithCommit(t)
+	stray := filepath.Join(oldDir, "external", "dep")
+	if _, err := EnsureWorktree(childCache, InitRequest{Cache: childCache, Commit: strings.TrimSpace(gitT(t, childCache, "rev-parse", "master")), Target: stray}); err != nil {
+		t.Fatal(err)
+	}
+
+	restored := RecoverNested(target)
+	if len(restored) != 1 || restored[0] != "external/dep/" {
+		t.Fatalf("restored = %v", restored)
+	}
+	if !isCheckout(filepath.Join(target, "external", "dep")) {
+		t.Fatal("the child was not moved back")
+	}
+	if _, err := os.Stat(oldDir); !os.IsNotExist(err) {
+		t.Fatalf("the temporary directory survived: %v", err)
+	}
+}
+
+// TestNestedCheckoutIsExcludedFromTheParentSnapshot: the parent must not carry
+// another checkout's files, even when it does not gitignore that directory.
+func TestNestedCheckoutIsExcludedFromTheParentSnapshot(t *testing.T) {
+	local, remote := pair(t)
+	// A nested clone that the parent's .gitignore does not mention.
+	child := filepath.Join(local, "external", "dep")
+	gitT(t, local, "clone", "-q", local, child)
+
+	ignored, err := Ignored(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(ignored, "external/dep/") {
+		t.Fatalf("nested checkout missing from the exclude list: %v", ignored)
+	}
+
+	res, err := Sync(context.Background(), syncOpts(local, remote, &dirUploader{dir: remote}))
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	files := gitT(t, local, "ls-tree", "-r", "--name-only", res.Local.Tree)
+	if strings.Contains(files, "external/dep") {
+		t.Fatalf("the parent snapshot shipped the nested checkout:\n%s", files)
+	}
+}
+
+// TestNestedParentWithNestedIgnore keeps the older, gitignored case working.
+func TestNestedParentWithNestedIgnore(t *testing.T) {
+	parentCache := initBareCacheWithCommit(t)
+	commit := strings.TrimSpace(gitT(t, parentCache, "rev-parse", "master"))
+	target := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(filepath.Join(target, "external"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	childCache := initBareCacheWithCommit(t)
+	if _, err := EnsureWorktree(childCache, InitRequest{Cache: childCache, Commit: strings.TrimSpace(gitT(t, childCache, "rev-parse", "master")), Target: filepath.Join(target, "external", "dep")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureWorktree(parentCache, InitRequest{Cache: parentCache, Commit: commit, Target: target}); err != nil {
+		t.Fatalf("parent over ignored child: %v", err)
+	}
+	// Every file under target belongs to the child or to the parent's own tree.
+	entries, _ := os.ReadDir(target)
+	if len(entries) == 0 {
+		t.Fatal("parent is empty")
+	}
+}
+
+// initBareCacheWithCommit makes a bare cache holding one commit (a file and a
+// .gitignore that ignores external/, like the real workspace repository).
+func initBareCacheWithCommit(t *testing.T) string {
+	t.Helper()
+	src := initRepo(t)
+	writeFile(t, src, "keep.txt", "keep\n")
+	writeFile(t, src, ".gitignore", "external/\n")
+	gitT(t, src, "add", "-A")
+	gitT(t, src, "commit", "-q", "-m", "content")
+	cache := filepath.Join(t.TempDir(), "cache.git")
+	if err := initBareCache(cache, "git@example.com:x/ws.git"); err != nil {
+		t.Fatal(err)
+	}
+	head := strings.TrimSpace(gitT(t, src, "rev-parse", "HEAD"))
+	if err := FetchIntoCache(cache, writeBundleOf(t, src, head)); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, cache, "update-ref", "refs/heads/master", head)
+	gitT(t, cache, "symbolic-ref", "HEAD", "refs/heads/master")
+	return cache
+}

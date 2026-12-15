@@ -33,6 +33,12 @@ func Ignored(dir string) ([]string, error) {
 			paths = append(paths, p)
 		}
 	}
+	// A nested checkout inside this one is another worktree, not content of this
+	// repository: exclude it even when this repository does not gitignore it, or
+	// its files would travel with the parent's snapshot. Tracked gitlinks (a
+	// submodule) are real content and stay.
+	paths = append(paths, untrackedNestedCheckouts(dir)...)
+	sort.Strings(paths)
 	return paths, nil
 }
 
@@ -74,7 +80,9 @@ func matchesE(path string, entries []string) bool {
 			continue
 		}
 		if strings.HasSuffix(e, "/") {
-			if strings.HasPrefix(path, e) {
+			// "node_modules/" also excludes a staged gitlink named exactly
+			// "node_modules" (a nested repository is one index entry, no slash).
+			if strings.HasPrefix(path, e) || path == strings.TrimSuffix(e, "/") {
 				return true
 			}
 			continue

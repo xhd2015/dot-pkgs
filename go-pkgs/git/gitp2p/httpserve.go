@@ -498,6 +498,11 @@ func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, encoded stri
 	}
 	defer unlock()
 
+	// A previous nesting may have been interrupted: put its children back.
+	if restored := RecoverNested(dir); len(restored) > 0 && h.opts.Warnf != nil {
+		h.opts.Warnf("gitp2p: restored %d nested checkout(s) under %s from an interrupted nesting", len(restored), dir)
+	}
+
 	// Ownership check under the lock: the client checked too, but only here is
 	// the answer authoritative (a concurrent sync may have recorded its claim in
 	// between). Force never overrides someone else's claim.
