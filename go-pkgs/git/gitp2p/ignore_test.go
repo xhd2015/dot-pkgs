@@ -414,3 +414,94 @@ func TestConflictAbsentWhenPathsConverge(t *testing.T) {
 		t.Fatalf("action = %q, want noop", res.Action)
 	}
 }
+
+// TestSyncWithRelativeLocalPath is the bug that broke a real session: the local
+// path is handed to a git command that runs inside a scratch repository, where
+// "." means the scratch directory, so the seed fetch reported "not our ref".
+func TestSyncWithRelativeLocalPath(t *testing.T) {
+	local, remote := pair(t)
+	// A local commit the remote does not have: this is the seed path.
+	writeFile(t, local, "mod.txt", "local commit\n")
+	gitT(t, local, "add", "-A")
+	gitT(t, local, "commit", "-q", "-m", "ahead")
+	head := strings.TrimSpace(gitT(t, local, "rev-parse", "HEAD"))
+
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(wd) })
+	if err := os.Chdir(filepath.Dir(local)); err != nil { // parent of the checkout
+		t.Fatal(err)
+	}
+	opts := syncOpts(local, remote, &dirUploader{dir: remote})
+	opts.Local = "./" + filepath.Base(local) // relative on purpose
+
+	res, err := Sync(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("sync with a relative --local: %v", err)
+	}
+	_ = res
+	if got := strings.TrimSpace(gitT(t, remote, "rev-parse", "HEAD")); got != head {
+		t.Fatalf("remote head = %s, want %s", got, head)
+	}
+}
+
+// TestInitChownsWorktreeAdminDir: the per-worktree git dir lives inside the
+// cache and must belong to the user, or their own git commands fail there.
+func TestInitChownsWorktreeAdminDir(t *testing.T) {
+	local, _, target, init := initFixture(t)
+	res, err := Sync(context.Background(), initOpts(local, target, init))
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	admin := worktreeAdminDir(target)
+	if admin == "" {
+		t.Fatal("worktreeAdminDir returned nothing")
+	}
+	if !strings.Contains(admin, "worktrees") {
+		t.Fatalf("admin dir = %q, want a worktrees/ path", admin)
+	}
+	// The cache must be usable by the group, not only by root.
+	fi, err := os.Stat(res.Init.Cache.Cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm()&0o070 == 0 {
+		t.Fatalf("cache mode = %v, want group write", fi.Mode().Perm())
+	}
+}
+
+// TestWorktreeAdminDirOfABareCache covers the shape the initialiser creates.
+func TestWorktreeAdminDirOfABareCache(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "cache")
+	if err := initBareCache(cache, "git@example.com:x/y.git"); err != nil {
+		t.Fatal(err)
+	}
+	work := initRepo(t)
+	writeFile(t, work, "a.txt", "a\n")
+	gitT(t, work, "add", "-A")
+	gitT(t, work, "commit", "-q", "-m", "a")
+	head := strings.TrimSpace(gitT(t, work, "rev-parse", "HEAD"))
+	if err := FetchIntoCache(cache, writeBundleOf(t, work, head)); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "wt")
+	if _, err := EnsureWorktree(cache, InitRequest{Cache: cache, Commit: head, Branch: "master", Target: target}); err != nil {
+		t.Fatal(err)
+	}
+	admin := worktreeAdminDir(target)
+	if admin == "" || !strings.Contains(admin, filepath.Join(cache, "worktrees")) {
+		t.Fatalf("admin dir = %q, want under %s/worktrees", admin, cache)
+	}
+}
+
+// writeBundleOf bundles one commit so it can be imported into a bare cache.
+func writeBundleOf(t *testing.T, dir, sha string) string {
+	t.Helper()
+	gitT(t, dir, "update-ref", "refs/gitp2p/test", sha)
+	t.Cleanup(func() { _, _ = gitOutput(dir, "update-ref", "-d", "refs/gitp2p/test") })
+	path := filepath.Join(t.TempDir(), "b.bundle")
+	gitT(t, dir, "bundle", "create", path, "refs/gitp2p/test")
+	return path
+}

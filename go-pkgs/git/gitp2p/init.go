@@ -453,8 +453,64 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 		res.Warning = fmt.Sprintf("branch %q is already checked out elsewhere in %s; created a detached worktree", req.Branch, cacheDir)
 	}
 	res.Created = true
+	// The worktree's own bookkeeping (HEAD, index, FETCH_HEAD, logs) lives inside
+	// the cache, not in the target directory: git creates it as whoever ran
+	// `worktree add` (root here), and a user working in the checkout would then
+	// hit "Permission denied" on the first write.
 	chownTree(req.Target, req.User)
+	if admin := worktreeAdminDir(req.Target); admin != "" {
+		chownTree(admin, req.User)
+	}
+	// The object store is shared: without group write, only root can add objects,
+	// so a user's own `git fetch` into the worktree fails there too.
+	makeGroupWritable(cacheDir)
 	return res, nil
+}
+
+// worktreeAdminDir reports the per-worktree git directory of a checkout (the one
+// holding HEAD/index/logs), or "" when it cannot be determined.
+func worktreeAdminDir(dir string) string {
+	out, err := gitOutput(dir, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return ""
+	}
+	p := strings.TrimSpace(out)
+	if p == "" {
+		return ""
+	}
+	if !filepath.IsAbs(p) {
+		abs, absErr := filepath.Abs(filepath.Join(dir, p))
+		if absErr != nil {
+			return ""
+		}
+		p = abs
+	}
+	return p
+}
+
+// makeGroupWritable grants the group write access to the cache, so every member
+// of the shared group (the /work/repos contract) can add objects and worktree
+// bookkeeping. Best effort: a cache that refuses is not a reason to fail a sync.
+func makeGroupWritable(root string) {
+	if root == "" {
+		return
+	}
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		info, statErr := d.Info()
+		if statErr != nil {
+			return nil
+		}
+		mode := info.Mode().Perm()
+		if d.IsDir() {
+			_ = os.Chmod(p, mode|0o770)
+			return nil
+		}
+		_ = os.Chmod(p, mode|0o660)
+		return nil
+	})
 }
 
 // isCheckout reports whether dir is a git checkout (worktree or clone).

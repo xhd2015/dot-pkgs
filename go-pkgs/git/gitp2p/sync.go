@@ -150,6 +150,13 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	if o.Facts == nil || o.Uploader == nil {
 		return res, fmt.Errorf("gitp2p sync: Facts and Uploader are required")
 	}
+	// Every command below runs either in the local checkout or in a scratch
+	// repository that receives the local path as an argument, where "." would
+	// resolve against the scratch directory instead of the checkout.
+	localDir, err := filepath.Abs(o.Local)
+	if err != nil {
+		return res, fmt.Errorf("gitp2p sync: resolve --local: %w", err)
+	}
 	explicit := normalizeExcludes(o.Excludes)
 	if o.Excludes == nil {
 		explicit = normalizeExcludes(DefaultExcludes())
@@ -228,7 +235,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		}
 	}
 
-	local, err := TakeSnapshot(o.Local, SnapshotOptions{
+	local, err := TakeSnapshot(localDir, SnapshotOptions{
 		Excludes:       remote.EffectiveIgnored,
 		IncludeIgnored: o.Force,
 		MaxPaths:       o.MaxPaths,
@@ -254,7 +261,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
 			return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
 		}
-		if _, err := gitOutput(scratch, "fetch", "--quiet", o.Local, local.Head); err != nil {
+		if _, err := gitOutput(scratch, "fetch", "--quiet", localDir, local.Head); err != nil {
 			return res, fmt.Errorf("seed local commit %s: %w", local.Head, err)
 		}
 		res.State, res.Ahead, res.Behind, err = Classify(scratch, local.Head, remote.Head)
@@ -323,7 +330,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	}
 
 	// ---- build the payload ------------------------------------------------
-	snapCommit, err := snapshotCommit(o.Local, local)
+	snapCommit, err := snapshotCommit(localDir, local)
 	if err != nil {
 		return res, err
 	}
@@ -331,13 +338,13 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	// would be refused (unadvertised object). Publishing it under a transient ref
 	// for the duration of the fetch keeps both properties: no lasting local
 	// change, and a normal advertised fetch.
-	if _, err := gitOutput(o.Local, "update-ref", "refs/gitp2p/snap", snapCommit); err != nil {
+	if _, err := gitOutput(localDir, "update-ref", "refs/gitp2p/snap", snapCommit); err != nil {
 		return res, fmt.Errorf("gitp2p sync: publish snapshot ref: %w", err)
 	}
 	defer func() {
-		_, _ = gitOutput(o.Local, "update-ref", "-d", "refs/gitp2p/snap")
+		_, _ = gitOutput(localDir, "update-ref", "-d", "refs/gitp2p/snap")
 	}()
-	if _, err := gitOutput(scratch, "fetch", "--quiet", o.Local, "refs/gitp2p/snap:refs/gitp2p/snap"); err != nil {
+	if _, err := gitOutput(scratch, "fetch", "--quiet", localDir, "refs/gitp2p/snap:refs/gitp2p/snap"); err != nil {
 		return res, fmt.Errorf("seed snapshot commit: %w", err)
 	}
 	bundlePath := filepath.Join(scratch, "sync.bundle")
@@ -437,7 +444,13 @@ func conflictDetail(conflicts []Conflict) []string {
 func initialise(ctx context.Context, o SyncOptions, remotePath, state string) (InitReport, error) {
 	report := InitReport{RemoteState: state}
 
-	head, branch, origin, err := localIdentity(o.Local)
+	// Same reason as in Sync: paths handed to git commands that run elsewhere
+	// (here: the bundle that travels to the cache) must be absolute.
+	localDir, err := filepath.Abs(o.Local)
+	if err != nil {
+		return report, fmt.Errorf("gitp2p sync: resolve --local: %w", err)
+	}
+	head, branch, origin, err := localIdentity(localDir)
 	if err != nil {
 		return report, err
 	}
@@ -450,7 +463,7 @@ func initialise(ctx context.Context, o SyncOptions, remotePath, state string) (I
 
 	cache, err := o.Initializer.LookupCache(ctx, CacheRequest{
 		Origin:   origin,
-		Basename: filepath.Base(filepath.Clean(o.Local)),
+		Basename: filepath.Base(filepath.Clean(localDir)),
 		Commit:   head,
 		User:     o.User,
 	})
@@ -462,7 +475,7 @@ func initialise(ctx context.Context, o SyncOptions, remotePath, state string) (I
 	// Only the commits the cache lacks travel; a cache that already holds this
 	// commit costs nothing (the "commit has" case).
 	if !cache.HasCommit {
-		bundle, size, bundleErr := cacheBundle(o.Local, head, cache.Tips, o.TempDir)
+		bundle, size, bundleErr := cacheBundle(localDir, head, cache.Tips, o.TempDir)
 		if bundleErr != nil {
 			return report, bundleErr
 		}
