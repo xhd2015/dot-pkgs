@@ -1170,3 +1170,71 @@ func TestRecoverNestedPrunesTheTemporaryRegistration(t *testing.T) {
 		t.Fatalf("a stale temporary worktree is still registered:\n%s", list)
 	}
 }
+
+// TestNestedCheckoutsDepthAndSkips pins the scan the fan-out relies on: depth 4
+// finds deep checkouts, deeper ones are out of reach, and the trees that hold no
+// checkout of ours are not walked.
+func TestNestedCheckoutsDepthAndSkips(t *testing.T) {
+	root := initRepo(t)
+	mkCheckout := func(rel string) {
+		t.Helper()
+		dir := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitT(t, dir, "init", "-q", ".")
+	}
+	mkCheckout("a/b/dep1")         // depth 3
+	mkCheckout("x/y/z/w/dep2")     // depth 5: out of reach
+	mkCheckout("node_modules/pkg") // skipped tree
+	mkCheckout("vendor/lib")       // skipped tree
+
+	got := NestedCheckouts(root, NestScanDepth)
+	if len(got) != 1 || got[0] != "a/b/dep1/" {
+		t.Fatalf("NestedCheckouts = %v, want [a/b/dep1/]", got)
+	}
+	if deeper := NestedCheckouts(root, 6); len(deeper) != 2 {
+		t.Fatalf("depth 6 = %v, want both", deeper)
+	}
+	// The root itself is never one of its own children.
+	for _, p := range got {
+		if strings.Trim(p, "/") == "" {
+			t.Fatalf("the root leaked into the scan: %v", got)
+		}
+	}
+}
+
+// TestUntrackedNestedCheckoutsSkipsGitlinks: a submodule is content of the parent
+// (a tracked gitlink), not an independent checkout to fan out to.
+func TestUntrackedNestedCheckoutsSkipsGitlinks(t *testing.T) {
+	root := initRepo(t)
+	// A tracked gitlink at external/sub (what a submodule looks like in the index).
+	sub := filepath.Join(root, "external", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, sub, "init", "-q", ".")
+	writeFile(t, sub, "f.txt", "f\n")
+	gitT(t, sub, "config", "user.email", "t@example.com")
+	gitT(t, sub, "config", "user.name", "t")
+	gitT(t, sub, "add", "-A")
+	gitT(t, sub, "commit", "-q", "-m", "sub")
+	gitT(t, root, "add", "-A") // records the gitlink
+	gitT(t, root, "commit", "-q", "-m", "with gitlink")
+
+	// An untracked checkout beside it is a real nested checkout.
+	other := filepath.Join(root, "external", "other")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, other, "init", "-q", ".")
+
+	got := UntrackedNestedCheckouts(root, NestScanDepth)
+	if len(got) != 1 || got[0] != "external/other/" {
+		t.Fatalf("untracked nested = %v, want only external/other/", got)
+	}
+	// Both are still visible to the raw scan.
+	if all := NestedCheckouts(root, NestScanDepth); len(all) != 2 {
+		t.Fatalf("all nested = %v, want two", all)
+	}
+}

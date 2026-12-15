@@ -20,18 +20,35 @@ import (
 // back in. Nothing needs repairing: a child's git directory keeps naming its
 // final path, so putting it back restores it.
 
+// skipInScan keeps the scan away from trees that hold no checkout of ours and
+// can be very large.
+var skipInScan = map[string]bool{
+	"node_modules": true, "vendor": true, ".build": true,
+	"dist": true, "artifacts": true,
+}
+
 const (
 	nestNewPrefix = ".gitp2p-new-"
 	nestOldSuffix = ".gitp2p-old-"
-	// nestScanDepth bounds how far a nested checkout is looked for: two levels
-	// covers `external/<name>` without walking a whole dependency tree.
-	nestScanDepth = 2
+	// NestScanDepth bounds how far a nested checkout is looked for. Four levels
+	// covers a workspace whose dependencies sit a couple of directories deep
+	// (`external/<name>`, `projects/<name>/<sub>`) without walking everything.
+	NestScanDepth = 4
 )
 
-// nestedCheckouts lists the git checkouts below dir, relative to it with a
+// nestedCheckouts is NestedCheckouts at the standard depth.
+func nestedCheckouts(dir string) []string {
+	return NestedCheckouts(dir, NestScanDepth)
+}
+
+// NestedCheckouts lists the git checkouts below dir, relative to it with a
 // trailing slash, in lexical order. A checkout is a directory holding .git
 // (a clone or a worktree); its contents are not searched further.
-func nestedCheckouts(dir string) []string {
+func NestedCheckouts(dir string, depth int) []string {
+	if depth <= 0 {
+		depth = NestScanDepth
+	}
+	maxDepth := depth
 	var out []string
 	var walk func(abs, rel string, depth int)
 	walk = func(abs, rel string, depth int) {
@@ -44,7 +61,7 @@ func nestedCheckouts(dir string) []string {
 				continue
 			}
 			name := e.Name()
-			if name == "node_modules" || name == "vendor" {
+			if skipInScan[name] {
 				continue
 			}
 			childAbs := filepath.Join(abs, name)
@@ -56,7 +73,7 @@ func nestedCheckouts(dir string) []string {
 				out = append(out, childRel+"/")
 				continue
 			}
-			if depth < nestScanDepth {
+			if depth < maxDepth {
 				walk(childAbs, childRel, depth+1)
 			}
 		}
@@ -66,13 +83,19 @@ func nestedCheckouts(dir string) []string {
 	return out
 }
 
-// untrackedNestedCheckouts lists the nested checkouts dir's repository does not
-// track. A tracked gitlink (a submodule) is real content and stays in the plan;
-// an untracked checkout inside this one is another worktree and must not travel
-// as files of this repository.
+// A tracked gitlink (a submodule) is real content and stays in the plan; an
+// untracked checkout inside this one is another worktree and must not travel as
+// files of this repository.
+// UntrackedNestedCheckouts is UntrackedNestedCheckouts at the standard depth.
 func untrackedNestedCheckouts(dir string) []string {
+	return UntrackedNestedCheckouts(dir, NestScanDepth)
+}
+
+// UntrackedNestedCheckouts lists the nested checkouts dir's repository does not
+// track: another checkout inside this one, not content of it.
+func UntrackedNestedCheckouts(dir string, depth int) []string {
 	var out []string
-	for _, rel := range nestedCheckouts(dir) {
+	for _, rel := range NestedCheckouts(dir, depth) {
 		p := strings.TrimSuffix(rel, "/")
 		if out2, err := gitOutput(dir, "ls-files", "--cached", "--", p); err == nil && strings.TrimSpace(out2) != "" {
 			continue // tracked: a gitlink
