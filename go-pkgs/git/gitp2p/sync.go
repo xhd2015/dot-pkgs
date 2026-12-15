@@ -155,6 +155,13 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	}
 	res.Remote = remote
 	res.Mode = mode
+
+	// The server echoes the expanded, validated path. Everything that reaches the
+	// git protocol endpoint must use it: that endpoint has no idea about "~".
+	remotePath := o.Remote
+	if strings.TrimSpace(remote.Path) != "" {
+		remotePath = remote.Path
+	}
 	res.LocalIgnored = localIgnored
 	res.EffectiveIgnored = remote.EffectiveIgnored
 
@@ -181,7 +188,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		if o.Fetcher == nil {
 			return res, fmt.Errorf("gitp2p sync: Fetcher is required when the two HEADs differ")
 		}
-		if err := o.Fetcher.Fetch(ctx, o.Remote, remote.Head, scratch); err != nil {
+		if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
 			return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
 		}
 		if _, err := gitOutput(scratch, "fetch", "--quiet", o.Local, local.Head); err != nil {
@@ -300,7 +307,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		return res, err
 	}
 	applied, err := o.Uploader.UploadSync(ctx, SyncRequest{
-		Repo:     o.Remote,
+		Repo:     remotePath,
 		Target:   local.Head,
 		Snapshot: snapCommit,
 		Ignored:  res.EffectiveIgnored,
