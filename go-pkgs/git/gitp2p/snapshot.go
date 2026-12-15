@@ -128,14 +128,20 @@ func filteredTree(dir string, env map[string]string, rev string, entries []strin
 		return "", fmt.Errorf("gitp2p: read-tree %s: %w", rev, err)
 	}
 	if withWorktree {
-		args := []string{"add", "-A"}
-		if includeIgnored {
-			// --ignore-errors lets a nested repository without commits be skipped
-			// instead of aborting the whole snapshot.
-			args = append(args, "--force", "--ignore-errors")
-		}
-		if _, err := gitOutputEnv(dir, env, args...); err != nil {
+		// Stage what git would stage by itself: tracked changes and untracked
+		// files that are not ignored.
+		if _, err := gitOutputEnv(dir, env, "add", "-A"); err != nil {
 			return "", fmt.Errorf("gitp2p: stage worktree: %w", err)
+		}
+		if includeIgnored {
+			// A forced sync replaces this checkout's ignore rules with the other
+			// side's, so files ignored here but not excluded by the shared set have
+			// to be staged too. Only those: `add -A --force` would hash every
+			// ignored file (node_modules and friends) and drop it again a moment
+			// later, which reads as a hang on a large tree.
+			if err := stageIgnoredNotExcluded(dir, env, entries); err != nil {
+				return "", err
+			}
 		}
 	}
 	drop, err := stagedDrop(dir, env, rev, normalizeExcludes(entries))
@@ -155,6 +161,37 @@ func filteredTree(dir string, env map[string]string, rev string, entries []strin
 		return "", fmt.Errorf("gitp2p: write-tree: %w", err)
 	}
 	return strings.TrimSpace(tree), nil
+}
+
+// stageIgnoredNotExcluded adds the ignored files the shared exclusion set does
+// not exclude. It is the narrow version of `git add -A --force`: the same tree,
+// without hashing everything the repository ignores.
+func stageIgnoredNotExcluded(dir string, env map[string]string, entries []string) error {
+	ignored, err := Ignored(dir)
+	if err != nil {
+		return fmt.Errorf("gitp2p: list ignored: %w", err)
+	}
+	norm := normalizeExcludes(entries)
+	var add []string
+	for _, p := range ignored {
+		if !matchesE(p, norm) {
+			add = append(add, p)
+		}
+	}
+	const chunk = 200
+	for i := 0; i < len(add); i += chunk {
+		end := i + chunk
+		if end > len(add) {
+			end = len(add)
+		}
+		// --ignore-errors lets a nested repository without commits be skipped
+		// instead of aborting the whole snapshot.
+		args := append([]string{"add", "--force", "--ignore-errors", "--"}, add[i:end]...)
+		if _, err := gitOutputEnv(dir, env, args...); err != nil {
+			return fmt.Errorf("gitp2p: stage ignored paths: %w", err)
+		}
+	}
+	return nil
 }
 
 // stagedDrop lists the staged paths covered by an exclusion entry that are not

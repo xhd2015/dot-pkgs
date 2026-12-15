@@ -1340,3 +1340,51 @@ func TestSyncFromShallowIntoMissingPath(t *testing.T) {
 		t.Fatalf("remote content = %q", got)
 	}
 }
+
+// TestForceStagesOnlyIgnoredNotExcluded: a forced snapshot must include what this
+// checkout ignores but the shared exclusion set does not (the other side's rules
+// replace ours), while staying fast by not hashing the rest.
+func TestForceStagesOnlyIgnoredNotExcluded(t *testing.T) {
+	dir := initRepo(t)
+	writeIgnore(t, dir, "dist/\nbuild/\n")
+	writeFile(t, dir, "dist/a.js", "a\n")
+	writeFile(t, dir, "build/b.txt", "b\n")
+	writeFile(t, dir, "keep.txt", "k\n")
+	gitT(t, dir, "add", "-A")
+	gitT(t, dir, "commit", "-q", "-m", "base")
+	writeFile(t, dir, "dist/a.js", "a2\n")
+	writeFile(t, dir, "build/b.txt", "b2\n")
+
+	// Excluded set: only build/. dist/ is ignored here but belongs to the other
+	// side's rules, so a forced snapshot has to carry it.
+	snap, err := TakeSnapshot(dir, SnapshotOptions{
+		Excludes:       []string{"build/"},
+		IncludeIgnored: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := gitT(t, dir, "ls-tree", "-r", "--name-only", snap.Tree)
+	if !strings.Contains(files, "dist/a.js") {
+		t.Fatalf("forced snapshot missing the ignored-but-not-excluded file:\n%s", files)
+	}
+	if strings.Contains(files, "build/b.txt") {
+		t.Fatalf("excluded file leaked into the snapshot:\n%s", files)
+	}
+
+	// With dist/ excluded too, nothing ignored is staged — the fast path.
+	snap2, err := TakeSnapshot(dir, SnapshotOptions{
+		Excludes:       []string{"build/", "dist/"},
+		IncludeIgnored: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files2 := gitT(t, dir, "ls-tree", "-r", "--name-only", snap2.Tree)
+	if strings.Contains(files2, "dist/a.js") || strings.Contains(files2, "build/b.txt") {
+		t.Fatalf("excluded files leaked:\n%s", files2)
+	}
+	if snap2.Tree == "" {
+		t.Fatal("no tree")
+	}
+}
