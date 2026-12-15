@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -548,11 +549,15 @@ func initialise(ctx context.Context, o SyncOptions, remotePath, state string) (I
 		if bundleErr != nil {
 			return report, bundleErr
 		}
-		defer os.Remove(bundle)
-		if err := o.Initializer.PushCache(ctx, cache.Cache, mustReadFile(bundle)); err != nil {
-			return report, err
+		// An empty bundle means the cache already holds everything the commit
+		// needs (its tips cover the history): nothing to send.
+		if size > 0 {
+			defer os.Remove(bundle)
+			if err := o.Initializer.PushCache(ctx, cache.Cache, mustReadFile(bundle)); err != nil {
+				return report, err
+			}
+			report.CloneBytes = size
 		}
-		report.CloneBytes = size
 	}
 
 	worktree, err := o.Initializer.InitWorktree(ctx, InitRequest{
@@ -590,13 +595,26 @@ func cacheBundle(localDir, head string, tips []string, tempDir string) (path str
 	}
 	defer func() { _, _ = gitOutput(localDir, "update-ref", "-d", ref) }()
 
-	args := []string{"bundle", "create", path, ref}
-	if len(tips) > 0 {
-		args = append(args, "--not")
-		args = append(args, tips...)
+	// The cache's refs are only useful as prerequisites when this checkout also
+	// has them: bundling `--not <unknown>` fails with "bad object", and a ref the
+	// cache holds from some other history says nothing about what is missing here.
+	known := make([]string, 0, len(tips))
+	for _, tip := range tips {
+		if tip != "" && exec.Command("git", "-C", localDir, "cat-file", "-e", tip+"^{commit}").Run() == nil {
+			known = append(known, tip)
+		}
 	}
-	if _, err = gitOutput(localDir, args...); err != nil {
-		return "", 0, err
+	args := []string{"bundle", "create", path, ref}
+	if len(known) > 0 {
+		args = append(args, "--not")
+		args = append(args, known...)
+	}
+	if out, err := gitOutput(localDir, args...); err != nil {
+		// Nothing to send: every commit is already covered by the prerequisites.
+		if strings.Contains(err.Error(), "empty bundle") || strings.Contains(out, "empty bundle") {
+			return "", 0, nil
+		}
+		return "", 0, fmt.Errorf("create the history bundle: %w", err)
 	}
 	fi, statErr := os.Stat(path)
 	if statErr != nil {

@@ -271,13 +271,20 @@ func (h *handler) serveCacheFetch(w http.ResponseWriter, r *http.Request) {
 			}
 			gotMeta = true
 		case "bundle":
-			n, copyErr := io.Copy(tmp, io.LimitReader(part, h.opts.MaxBundleBytes+1))
+			// A cache is filled with a repository's whole history the first time,
+			// which is not the size of a sync delta: the cache import gets its own,
+			// larger cap (the body is streamed to a file, not held in memory).
+			limit := h.opts.MaxBundleBytes
+			if limit < maxCacheBundleBytes {
+				limit = maxCacheBundleBytes
+			}
+			n, copyErr := io.Copy(tmp, io.LimitReader(part, limit+1))
 			if copyErr != nil {
 				http.Error(w, copyErr.Error(), http.StatusInternalServerError)
 				return
 			}
-			if n > h.opts.MaxBundleBytes {
-				http.Error(w, fmt.Sprintf("bundle exceeds %d bytes", h.opts.MaxBundleBytes), http.StatusRequestEntityTooLarge)
+			if n > limit {
+				http.Error(w, fmt.Sprintf("bundle exceeds %d bytes", limit), http.StatusRequestEntityTooLarge)
 				return
 			}
 			gotBundle = true
@@ -358,6 +365,10 @@ func (h *handler) serveClaim(w http.ResponseWriter, r *http.Request, encoded str
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"owner": ReadOwner(gitDir)})
 }
+
+// maxCacheBundleBytes is the import cap for one cache fetch: a repository's full
+// history, not a sync delta.
+const maxCacheBundleBytes = 1 << 30
 
 // writeMappingError answers 409 with the owner details, so the client can print
 // who holds the worktree instead of a bare "already in use".

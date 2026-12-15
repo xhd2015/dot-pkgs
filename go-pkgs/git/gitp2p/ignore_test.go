@@ -1238,3 +1238,31 @@ func TestUntrackedNestedCheckoutsSkipsGitlinks(t *testing.T) {
 		t.Fatalf("all nested = %v, want two", all)
 	}
 }
+
+// TestCacheBundleSkipsUnknownPrerequisites: the cache reports its refs as bundle
+// prerequisites, but a ref this checkout does not have is a "bad object" for
+// `git bundle create` — and a ref from another history says nothing about what is
+// missing here.
+func TestCacheBundleSkipsUnknownPrerequisites(t *testing.T) {
+	local, _ := pair(t)
+	head := strings.TrimSpace(gitT(t, local, "rev-parse", "HEAD"))
+	// One known tip, one the local repository has never seen.
+	unknown := strings.Repeat("ab", 20)
+	// A prerequisite the local repository knows covers head: nothing to send, and
+	// an empty bundle is reported as an empty payload, not an error.
+	_, size, err := cacheBundle(local, head, []string{head, unknown}, t.TempDir())
+	if err != nil {
+		t.Fatalf("cacheBundle with an unknown prerequisite: %v", err)
+	}
+	if size != 0 {
+		t.Fatalf("nothing new should travel, got %d bytes", size)
+	}
+	// With no prerequisites the whole history travels.
+	path2, size2, err := cacheBundle(local, head, nil, t.TempDir())
+	if err != nil {
+		t.Fatalf("cacheBundle without prerequisites: %v", err)
+	}
+	if _, err := os.Stat(path2); err != nil || size2 == 0 {
+		t.Fatalf("a full bundle must exist: %v size=%d", err, size2)
+	}
+}
