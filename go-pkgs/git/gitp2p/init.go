@@ -385,14 +385,52 @@ func cacheTips(dir string) []string {
 	return tips
 }
 
+// ShallowBoundaries lists the commits a shallow checkout treats as its history's
+// roots. A bundle built there carries those commits without their parents, so the
+// receiver has to be told the same boundaries or the fetch fails with "did not
+// send all necessary objects".
+func ShallowBoundaries(dir string) []string {
+	out, err := gitOutput(dir, "rev-parse", "--git-path", "shallow")
+	if err != nil {
+		return nil
+	}
+	path := strings.TrimSpace(out)
+	if path == "" {
+		return nil
+	}
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out2 []string
+	for _, line := range strings.Split(string(b), "\n") {
+		if v := strings.TrimSpace(line); v != "" {
+			out2 = append(out2, v)
+		}
+	}
+	return out2
+}
+
 // FetchIntoCache imports a bundle into the cache repository. The bundle's refs
 // are stored under refs/gitp2p/cache/* so they never clash with real branches.
-func FetchIntoCache(cacheDir, bundlePath string) error {
+// shallow are the boundaries the bundle was cut at (empty for a full history).
+func FetchIntoCache(cacheDir, bundlePath string, shallow []string) error {
 	if cacheDir == "" || bundlePath == "" {
 		return fmt.Errorf("gitp2p: cache and bundle are required")
 	}
 	if out, err := exec.Command("git", "-C", cacheDir, "bundle", "verify", bundlePath).CombinedOutput(); err != nil {
 		return fmt.Errorf("gitp2p: verify bundle: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	// Mark the cache shallow where the source was: the bundle cannot say it, and
+	// without it the missing parents look like a broken pack.
+	if len(shallow) > 0 {
+		lines := strings.Join(shallow, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(cacheDir, "shallow"), []byte(lines), 0o644); err != nil {
+			return fmt.Errorf("gitp2p: mark the cache shallow: %w", err)
+		}
 	}
 	// A bundle created without an explicit ref has a single head commit; fetch
 	// every branch it carries and let git fast-forward nothing (bare cache).

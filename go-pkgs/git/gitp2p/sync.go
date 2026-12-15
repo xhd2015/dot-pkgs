@@ -49,7 +49,7 @@ type FactsProvider interface {
 // that does not exist yet (or is empty).
 type Initializer interface {
 	LookupCache(ctx context.Context, req CacheRequest) (CacheInfo, error)
-	PushCache(ctx context.Context, cache string, bundle []byte) error
+	PushCache(ctx context.Context, cache string, bundle []byte, shallow []string) error
 	InitWorktree(ctx context.Context, req InitRequest) (InitResult, error)
 }
 
@@ -307,7 +307,10 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
 			return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
 		}
-		if _, err := gitOutput(scratch, "fetch", "--quiet", localDir, local.Head); err != nil {
+		// A shallow local checkout only knows its own window of history; without
+		// --update-shallow the fetch reports "shallow roots are not allowed to be
+		// updated" and silently lands no ref at all.
+		if _, err := gitOutput(scratch, "fetch", "--quiet", "--update-shallow", localDir, local.Head); err != nil {
 			return res, fmt.Errorf("seed local commit %s: %w", local.Head, err)
 		}
 		res.State, res.Ahead, res.Behind, err = Classify(scratch, local.Head, remote.Head)
@@ -393,7 +396,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	defer func() {
 		_, _ = gitOutput(localDir, "update-ref", "-d", "refs/gitp2p/snap")
 	}()
-	if _, err := gitOutput(scratch, "fetch", "--quiet", localDir, "refs/gitp2p/snap:refs/gitp2p/snap"); err != nil {
+	if _, err := gitOutput(scratch, "fetch", "--quiet", "--update-shallow", localDir, "refs/gitp2p/snap:refs/gitp2p/snap"); err != nil {
 		return res, fmt.Errorf("seed snapshot commit: %w", err)
 	}
 	bundlePath := filepath.Join(scratch, "sync.bundle")
@@ -553,7 +556,7 @@ func initialise(ctx context.Context, o SyncOptions, remotePath, state string) (I
 		// needs (its tips cover the history): nothing to send.
 		if size > 0 {
 			defer os.Remove(bundle)
-			if err := o.Initializer.PushCache(ctx, cache.Cache, mustReadFile(bundle)); err != nil {
+			if err := o.Initializer.PushCache(ctx, cache.Cache, mustReadFile(bundle), ShallowBoundaries(localDir)); err != nil {
 				return report, err
 			}
 			report.CloneBytes = size

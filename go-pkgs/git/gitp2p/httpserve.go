@@ -246,7 +246,8 @@ func (h *handler) serveCacheFetch(w http.ResponseWriter, r *http.Request) {
 	defer os.Remove(bundlePath)
 
 	var meta struct {
-		Cache string `json:"cache"`
+		Cache   string   `json:"cache"`
+		Shallow []string `json:"shallow,omitempty"`
 	}
 	reader, err := r.MultipartReader()
 	if err != nil {
@@ -308,7 +309,7 @@ func (h *handler) serveCacheFetch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not a cache repository", http.StatusNotFound)
 		return
 	}
-	if err := FetchIntoCache(cache, bundlePath); err != nil {
+	if err := FetchIntoCache(cache, bundlePath, meta.Shallow); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

@@ -28,7 +28,7 @@ func (d *dirInitializer) LookupCache(ctx context.Context, req CacheRequest) (Cac
 	return info, err
 }
 
-func (d *dirInitializer) PushCache(ctx context.Context, cache string, bundle []byte) error {
+func (d *dirInitializer) PushCache(ctx context.Context, cache string, bundle []byte, shallow []string) error {
 	d.pushed++
 	d.pushBytes += int64(len(bundle))
 	f, err := os.CreateTemp("", "gitp2p-cache-*.bundle")
@@ -44,7 +44,7 @@ func (d *dirInitializer) PushCache(ctx context.Context, cache string, bundle []b
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return FetchIntoCache(cache, name)
+	return FetchIntoCache(cache, name, shallow)
 }
 
 func (d *dirInitializer) InitWorktree(ctx context.Context, req InitRequest) (InitResult, error) {

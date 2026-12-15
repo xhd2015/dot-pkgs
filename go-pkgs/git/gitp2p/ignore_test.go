@@ -483,7 +483,7 @@ func TestWorktreeAdminDirOfABareCache(t *testing.T) {
 	gitT(t, work, "add", "-A")
 	gitT(t, work, "commit", "-q", "-m", "a")
 	head := strings.TrimSpace(gitT(t, work, "rev-parse", "HEAD"))
-	if err := FetchIntoCache(cache, writeBundleOf(t, work, head)); err != nil {
+	if err := FetchIntoCache(cache, writeBundleOf(t, work, head), nil); err != nil {
 		t.Fatal(err)
 	}
 	target := filepath.Join(t.TempDir(), "wt")
@@ -1068,7 +1068,7 @@ func initBareCacheWithCommit(t *testing.T) string {
 		t.Fatal(err)
 	}
 	head := strings.TrimSpace(gitT(t, src, "rev-parse", "HEAD"))
-	if err := FetchIntoCache(cache, writeBundleOf(t, src, head)); err != nil {
+	if err := FetchIntoCache(cache, writeBundleOf(t, src, head), nil); err != nil {
 		t.Fatal(err)
 	}
 	gitT(t, cache, "update-ref", "refs/heads/master", head)
@@ -1140,7 +1140,7 @@ func (n *nestTestInitializer) LookupCache(ctx context.Context, req CacheRequest)
 	return CacheInfo{Cache: n.source, HasCommit: true}, nil
 }
 
-func (n *nestTestInitializer) PushCache(ctx context.Context, cache string, bundle []byte) error {
+func (n *nestTestInitializer) PushCache(ctx context.Context, cache string, bundle []byte, shallow []string) error {
 	return nil
 }
 
@@ -1264,5 +1264,79 @@ func TestCacheBundleSkipsUnknownPrerequisites(t *testing.T) {
 	}
 	if _, err := os.Stat(path2); err != nil || size2 == 0 {
 		t.Fatalf("a full bundle must exist: %v size=%d", err, size2)
+	}
+}
+
+// TestSyncFromShallowCheckout: a shallow clone has a truncated history, and
+// fetching its commits into the scratch repository used to fail silently
+// ("shallow roots are not allowed to be updated"), which surfaced as
+// `create bundle: fatal: ambiguous argument 'refs/gitp2p/snap'`.
+func TestSyncFromShallowCheckout(t *testing.T) {
+	local, remote := pair(t)
+	// Rebuild the local side as a shallow clone of its own history: same content,
+	// truncated ancestry.
+	shallow := filepath.Join(t.TempDir(), "shallow")
+	gitT(t, filepath.Dir(shallow), "clone", "-q", "--depth", "1", "file://"+local, shallow)
+	gitT(t, shallow, "config", "user.email", "t@example.com")
+	gitT(t, shallow, "config", "user.name", "t")
+	gitT(t, shallow, "config", "core.hooksPath", filepath.Join(t.TempDir()))
+	if got := strings.TrimSpace(gitT(t, shallow, "rev-parse", "--is-shallow-repository")); got != "true" {
+		t.Skipf("setup did not produce a shallow clone: %s", got)
+	}
+
+	// A local commit on top of the shallow window: this is the seed path.
+	writeFile(t, shallow, "mod.txt", "shallow edit\n")
+	writeFile(t, shallow, "added.txt", "new\n")
+	gitT(t, shallow, "add", "-A")
+	gitT(t, shallow, "commit", "-q", "-m", "shallow commit")
+	head := strings.TrimSpace(gitT(t, shallow, "rev-parse", "HEAD"))
+
+	up := &dirUploader{dir: remote}
+	res, err := Sync(context.Background(), syncOpts(shallow, remote, up))
+	if err != nil {
+		t.Fatalf("sync from a shallow checkout: %v", err)
+	}
+	if res.Action == "noop" {
+		t.Fatalf("nothing was applied: %+v", res)
+	}
+	if got := strings.TrimSpace(gitT(t, remote, "rev-parse", "HEAD")); got != head {
+		t.Fatalf("remote HEAD = %s, want %s", got, head)
+	}
+	if got := readFile(t, remote, "mod.txt"); got != "shallow edit\n" {
+		t.Fatalf("remote content = %q", got)
+	}
+}
+
+// TestSyncFromShallowIntoMissingPath covers the first sync (init) from a shallow
+// checkout: the cache bundle is built inside the shallow repository itself.
+func TestSyncFromShallowIntoMissingPath(t *testing.T) {
+	local, _ := pair(t)
+	shallow := filepath.Join(t.TempDir(), "shallow")
+	gitT(t, filepath.Dir(shallow), "clone", "-q", "--depth", "1", "file://"+local, shallow)
+	if got := strings.TrimSpace(gitT(t, shallow, "rev-parse", "--is-shallow-repository")); got != "true" {
+		t.Skipf("setup did not produce a shallow clone: %s", got)
+	}
+	gitT(t, shallow, "remote", "set-url", "origin", "git@github.com:xhd2015/shallow-demo.git")
+	writeFile(t, shallow, "mod.txt", "from shallow\n")
+
+	target := filepath.Join(t.TempDir(), "ws", "shallow-demo")
+	init := &dirInitializer{cacheRoot: filepath.Join(t.TempDir(), "repos")}
+	if err := os.MkdirAll(init.cacheRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opts := SyncOptions{
+		Local: shallow, Remote: target,
+		Facts: fakeFacts{dir: target}, Fetcher: localFetcher{dir: target},
+		Uploader: &dirUploader{dir: target}, Initializer: init, Force: true,
+	}
+	res, err := Sync(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("first sync from a shallow checkout: %v", err)
+	}
+	if res.Init == nil || !res.Init.Cache.Created {
+		t.Fatalf("init report = %+v", res.Init)
+	}
+	if got := readFile(t, target, "mod.txt"); got != "from shallow\n" {
+		t.Fatalf("remote content = %q", got)
 	}
 }
