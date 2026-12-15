@@ -64,6 +64,9 @@ type MappingError struct {
 	Remote string
 	Owner  *Owner
 	This   Owner
+	// GitDir is the worktree's git directory, where the claim lives: the advice
+	// to free the worktree can then name the exact file.
+	GitDir string
 }
 
 func (e *MappingError) Error() string {
@@ -153,5 +156,5 @@ func CheckOwner(gitDir, remotePath string, this Owner) error {
 	if owner == nil || owner.Matches(this.Source, this.Host) {
 		return nil
 	}
-	return &MappingError{Remote: remotePath, Owner: owner, This: this}
+	return &MappingError{Remote: remotePath, Owner: owner, This: this, GitDir: gitDir}
 }
