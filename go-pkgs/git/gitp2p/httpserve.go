@@ -370,10 +370,11 @@ func writeMappingError(w http.ResponseWriter, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusConflict)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error":  "mapped to another checkout",
-		"remote": me.Remote,
-		"owner":  me.Owner,
-		"this":   me.This,
+		"error":   "mapped to another checkout",
+		"remote":  me.Remote,
+		"owner":   me.Owner,
+		"this":    me.This,
+		"git_dir": me.GitDir,
 	})
 }
 

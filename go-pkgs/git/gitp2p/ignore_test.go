@@ -779,3 +779,36 @@ func TestClaimNeedsASource(t *testing.T) {
 		t.Fatalf("status = %d, want 400", resp.StatusCode)
 	}
 }
+
+// TestMappingConflictAnswersWithTheGitDir: the 409 body must name the worktree's
+// git directory, or the hint can only guess where the record lives.
+func TestMappingConflictAnswersWithTheGitDir(t *testing.T) {
+	_, remote := pair(t)
+	srv := newHandler(t, filepath.Dir(remote))
+	gitDir, err := AbsGitDir(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteOwner(gitDir, Owner{Source: "/Users/a/src/repo", Host: "mac-a"}); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]string{"source": "/Users/a/src/other", "host": "mac-a"})
+	resp, err := httpPostJSON(srv.URL+"/api/gitp2p/"+EncodeRepo(remote)+"/claim", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("status = %d %s", resp.StatusCode, raw)
+	}
+	var out struct {
+		GitDir string `json:"git_dir"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.GitDir != gitDir {
+		t.Fatalf("git_dir = %q, want %q", out.GitDir, gitDir)
+	}
+}
