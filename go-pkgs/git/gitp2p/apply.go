@@ -3,6 +3,7 @@ package gitp2p
 import (
 	"fmt"
 	"os"
+	userpkg "os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -165,7 +166,11 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 			"paths":   res.Discarded.Paths,
 			"files":   res.Discarded.Files,
 		})
-		if !o.NoBackup {
+		// A backup protects remote work. When nothing on the remote is being
+		// replaced there is nothing to protect, and the backup of an unchanged
+		// checkout costs a full-tree snapshot.
+		nothingToProtect := res.Discarded.Commits == 0 && len(res.Discarded.Paths) == 0 && len(res.Discarded.Files) == 0
+		if !o.NoBackup && !nothingToProtect {
 			backup, backupErr := CreateBackup(o.Dir)
 			if backupErr != nil {
 				return res, fmt.Errorf("apply: refusing to force without a backup: %w", backupErr)
@@ -233,6 +238,12 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		return res, err
 	}
 
+	// Refresh the checkout's index now: read-tree wrote every file and the index
+	// within the same second, so git treats every entry as racily clean and the
+	// next snapshot (here and in the facts call that follows) re-hashes the whole
+	// working tree — 1.5 s on a 20k-file checkout instead of 0.2 s.
+	_, _ = gitIn(o, "update-index", "--refresh")
+
 	after, err := TakeSnapshot(o.Dir, SnapshotOptions{Excludes: o.Ignored, IncludeIgnored: o.Force})
 	if err != nil {
 		return res, err
@@ -261,7 +272,7 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		"paths":  res.Paths,
 		"ms":     res.Ms,
 	})
-	handBackOwnership(o)
+	handBackOwnership(o, res, after)
 	recordOwner(o)
 	return res, nil
 }
@@ -283,13 +294,51 @@ func recordOwner(o ApplyOptions) {
 // handBackOwnership gives the checkout back to the user it belongs to. The apply
 // itself ran as the server's user (root), so both the working tree and the
 // per-worktree git dir would otherwise stay unwritable for them.
-func handBackOwnership(o ApplyOptions) {
+func handBackOwnership(o ApplyOptions, res ApplyResult, after Snapshot) {
 	if o.User == "" {
 		return
 	}
-	chownTree(o.Dir, o.User)
+	// A fast-forward rewrote every file, so the whole tree needs the user's
+	// ownership. A file-only apply wrote just the paths that differ, and walking
+	// the other twenty thousand entries (a chown each) is the difference between
+	// 0.4 s and 0.02 s on a large checkout.
+	if strings.HasPrefix(res.Action, "ff") || after.Dirty == 0 {
+		chownTree(o.Dir, o.User)
+	} else {
+		chownPaths(o.Dir, o.User, after.Paths)
+	}
 	if admin := worktreeAdminDir(o.Dir); admin != "" {
 		chownTree(admin, o.User)
+	}
+}
+
+// chownPaths hands the files an apply wrote to the user, leaving the rest alone.
+// The top-level entries of each path (its directory chain) are done as well so a
+// newly created directory is writable by its owner.
+func chownPaths(dir, user string, paths []Change) {
+	u, err := userpkg.Lookup(user)
+	if err != nil {
+		return
+	}
+	uid, gid := parseID(u.Uid), parseID(u.Gid)
+	if uid < 0 || gid < 0 {
+		return
+	}
+	done := map[string]struct{}{}
+	own := func(p string) {
+		if _, ok := done[p]; ok {
+			return
+		}
+		done[p] = struct{}{}
+		_ = os.Lchown(p, uid, gid)
+	}
+	own(dir)
+	for _, c := range paths {
+		full := filepath.Join(dir, filepath.FromSlash(c.Path))
+		own(full)
+		for parent := filepath.Dir(full); strings.HasPrefix(parent, dir) && parent != dir; parent = filepath.Dir(parent) {
+			own(parent)
+		}
 	}
 }
 

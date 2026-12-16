@@ -87,6 +87,14 @@ func TakeSnapshot(dir string, o SnapshotOptions) (Snapshot, error) {
 	// that would make it lie (assume-unchanged, skip-worktree), in which case the
 	// old, slower path is taken and the result is exactly what it always was.
 	seeded := seedIndexFromCheckout(dir, idxPath)
+	if seeded {
+		// The copy carries the checkout's stat cache. When that cache is stale —
+		// every file was written in the same second as the index by a checkout,
+		// a rebase or our own apply — git treats every entry as racily clean and
+		// re-hashes the whole tree (1.5 s on twenty thousand files instead of
+		// 0.2 s). Refreshing first settles the cache.
+		_, _ = gitOutputEnv(dir, env, "update-index", "--refresh")
+	}
 	skipReadTree := seeded
 	if seeded {
 		s.IndexFrom = "checkout"

@@ -526,7 +526,7 @@ func TestApplyHandsOwnershipBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handBackOwnership(ApplyOptions{Dir: remote})
+	handBackOwnership(ApplyOptions{Dir: remote}, ApplyResult{}, Snapshot{})
 	after, err := os.Stat(filepath.Join(remote, "mod.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -535,7 +535,7 @@ func TestApplyHandsOwnershipBack(t *testing.T) {
 		t.Fatalf("mode changed without a user: %v -> %v", before.Mode(), after.Mode())
 	}
 	// A user that does not exist is ignored rather than failing the apply.
-	handBackOwnership(ApplyOptions{Dir: remote, User: "no-such-user-gitp2p"})
+	handBackOwnership(ApplyOptions{Dir: remote, User: "no-such-user-gitp2p"}, ApplyResult{}, Snapshot{})
 }
 
 // TestOwnerRecordedAndEnforced is the collision guard: a worktree remembers which
