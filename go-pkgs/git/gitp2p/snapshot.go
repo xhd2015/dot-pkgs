@@ -317,7 +317,7 @@ func treeEntries(dir, rev string) (map[string]struct{}, error) {
 
 // gitInputEnv runs git with the given stdin and extra environment.
 func gitInputEnv(dir string, env map[string]string, input string, args ...string) (string, error) {
-	full := append([]string{"-C", dir}, args...)
+	full := append(append(safeDirArgs(dir), "-C", dir), args...)
 	cmd := exec.Command("git", full...)
 	if len(env) > 0 {
 		cmd.Env = os.Environ()
@@ -384,7 +384,7 @@ func blobBytes(dir string, blobs []string) int64 {
 	if len(blobs) == 0 {
 		return 0
 	}
-	cmd := exec.Command("git", "-C", dir, "cat-file", "--batch-check")
+	cmd := exec.Command("git", append(safeDirArgs(dir), "-C", dir, "cat-file", "--batch-check")...)
 	cmd.Stdin = strings.NewReader(strings.Join(blobs, "\n") + "\n")
 	out, err := cmd.Output()
 	if err != nil {

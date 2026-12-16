@@ -12,9 +12,11 @@ import (
 // Backup is a recovery point created before a forced sync overwrites the remote.
 //
 // It is a real git branch pointing at a commit whose tree is the remote's whole
-// working tree at that moment, plus a worktree in the temp directory that
-// materialises it. Nothing is copied by hand: the commit already carries the
-// uncommitted content, so `git worktree add` is all that is needed.
+// working tree at that moment, plus a worktree registered for it in the temp
+// directory. The worktree is registered without checking anything out: the
+// commit already carries the content, and materialising tens of thousands of
+// files is exactly the cost a backup must not pay. `checkout: git -C <path>
+// checkout -f` brings the files back on demand.
 type Backup struct {
 	// Path is the worktree holding the pre-sync content.
 	Path string `json:"path"`
@@ -65,27 +67,22 @@ func CreateBackup(dir string) (Backup, error) {
 	}
 	b.Snapshot = strings.TrimSpace(snapCommit)
 
-	if _, err := gitOutput(dir, "worktree", "add", "-b", branch, b.Path, b.Snapshot); err != nil {
+	// --no-checkout: the commit already holds the content; writing the files out
+	// is the expensive part of a backup on a large checkout and is only needed
+	// when someone actually restores it (see RecoveryLines).
+	if _, err := gitOutput(dir, "worktree", "add", "--no-checkout", "-b", branch, b.Path, b.Snapshot); err != nil {
 		return b, fmt.Errorf("gitp2p backup: create worktree %s: %w", b.Path, err)
 	}
 	// The server usually runs as root while the checkout belongs to a user;
 	// hand the backup over so the owner can read it.
 	chownTo(dir, b.Path)
-
-	// Verify the materialised content before anything is destroyed.
-	check, err := TakeSnapshot(b.Path, full)
-	if err != nil {
-		return b, fmt.Errorf("gitp2p backup: verify %s: %w", b.Path, err)
-	}
-	if check.Tree != snap.Tree {
-		return b, fmt.Errorf("gitp2p backup: %s does not reproduce the working tree (%s != %s)", b.Path, check.Tree, snap.Tree)
-	}
 	return b, nil
 }
 
 // RecoveryLines are the commands a human needs to inspect or restore a backup.
 func (b Backup) RecoveryLines() []string {
 	return []string{
+		"checkout: git -C " + b.Path + " checkout -f",
 		"inspect : git -C " + b.Path + " status",
 		"diff    : git diff " + b.Branch + "^ " + b.Branch,
 		"commits : git log --oneline " + b.Branch + "^",

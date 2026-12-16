@@ -339,14 +339,14 @@ func initBareCache(path, origin string) error {
 		return fmt.Errorf("gitp2p: create cache %s: %v: %s", path, err, strings.TrimSpace(string(out)))
 	}
 	if origin != "" {
-		cmd := exec.Command("git", "-C", path, "remote", "add", "origin", origin)
+		cmd := exec.Command("git", append(safeDirArgs(path), "-C", path, "remote", "add", "origin", origin)...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("gitp2p: set origin on %s: %v: %s", path, err, strings.TrimSpace(string(out)))
 		}
 	}
 	// A freshly initialised bare repository gets a usable HEAD so worktree add
 	// does not complain about an unborn branch.
-	_ = exec.Command("git", "-C", path, "symbolic-ref", "HEAD", "refs/heads/master").Run()
+	_ = exec.Command("git", append(safeDirArgs(path), "-C", path, "symbolic-ref", "HEAD", "refs/heads/master")...).Run()
 	return nil
 }
 
@@ -354,13 +354,13 @@ func hasCommit(dir, commit string) bool {
 	if commit == "" {
 		return false
 	}
-	return exec.Command("git", "-C", dir, "cat-file", "-e", commit+"^{commit}").Run() == nil
+	return exec.Command("git", append(safeDirArgs(dir), "-C", dir, "cat-file", "-e", commit+"^{commit}")...).Run() == nil
 }
 
 // cacheTips lists the object ids the cache already holds refs for; the client
 // uses them as bundle prerequisites so only the missing commits travel.
 func cacheTips(dir string) []string {
-	out, err := exec.Command("git", "-C", dir, "for-each-ref", "--format=%(objectname)").Output()
+	out, err := exec.Command("git", append(safeDirArgs(dir), "-C", dir, "for-each-ref", "--format=%(objectname)")...).Output()
 	if err != nil {
 		return nil
 	}
@@ -421,7 +421,7 @@ func FetchIntoCache(cacheDir, bundlePath string, shallow []string) error {
 	if cacheDir == "" || bundlePath == "" {
 		return fmt.Errorf("gitp2p: cache and bundle are required")
 	}
-	if out, err := exec.Command("git", "-C", cacheDir, "bundle", "verify", bundlePath).CombinedOutput(); err != nil {
+	if out, err := exec.Command("git", append(safeDirArgs(cacheDir), "-C", cacheDir, "bundle", "verify", bundlePath)...).CombinedOutput(); err != nil {
 		return fmt.Errorf("gitp2p: verify bundle: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	// Mark the cache shallow where the source was: the bundle cannot say it, and
@@ -434,8 +434,9 @@ func FetchIntoCache(cacheDir, bundlePath string, shallow []string) error {
 	}
 	// A bundle created without an explicit ref has a single head commit; fetch
 	// every branch it carries and let git fast-forward nothing (bare cache).
-	cmd := exec.Command("git", "-C", cacheDir, "fetch", "--quiet", "--no-tags", bundlePath,
+	fetchArgs := append(safeDirArgs(cacheDir), "-C", cacheDir, "fetch", "--quiet", "--no-tags", bundlePath,
 		"+refs/*:refs/gitp2p/cache/*")
+	cmd := exec.Command("git", fetchArgs...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("gitp2p: fetch bundle into cache: %v: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -500,7 +501,7 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 		return res, err
 	}
 
-	args := []string{"-C", cacheDir, "worktree", "add", "--quiet"}
+	args := append(safeDirArgs(cacheDir), "-C", cacheDir, "worktree", "add", "--quiet")
 	if req.Branch != "" {
 		args = append(args, "-B", req.Branch, req.Target, req.Commit)
 	} else {
@@ -508,7 +509,7 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 	}
 	if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
 		// The branch is probably checked out in another worktree of the cache.
-		detachedArgs := []string{"-C", cacheDir, "worktree", "add", "--quiet", "--detach", req.Target, req.Commit}
+		detachedArgs := append(safeDirArgs(cacheDir), "-C", cacheDir, "worktree", "add", "--quiet", "--detach", req.Target, req.Commit)
 		if out2, err2 := exec.Command("git", detachedArgs...).CombinedOutput(); err2 != nil {
 			return res, fmt.Errorf("gitp2p: worktree add %s: %v: %s / %v: %s",
 				req.Target, err, strings.TrimSpace(string(out)), err2, strings.TrimSpace(string(out2)))

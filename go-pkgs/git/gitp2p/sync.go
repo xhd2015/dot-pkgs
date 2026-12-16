@@ -106,12 +106,15 @@ type SyncOptions struct {
 	Remote string
 	User   string
 
-	Excludes    []string
-	DryRun      bool
-	Force       bool
-	MaxBytes    int64
-	MaxPaths    int
-	TempDir     string
+	Excludes []string
+	DryRun   bool
+	Force    bool
+	MaxBytes int64
+	MaxPaths int
+	TempDir  string
+	// ScratchDir, when set, keeps the fetch target between runs, so a repeated
+	// sync only transfers what is new. Empty: a fresh one per run.
+	ScratchDir  string
 	Facts       FactsProvider
 	Fetcher     Fetcher
 	Uploader    Uploader
@@ -292,42 +295,41 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	res.Local = local
 
 	// ---- layer 1: history -------------------------------------------------
-	scratch, cleanup, err := scratchRepo(o.TempDir)
+	scratch, cleanup, err := scratchRepo(o.TempDir, o.ScratchDir)
 	if err != nil {
 		return res, err
 	}
 	defer cleanup()
 
-	if local.Head == remote.Head {
+	switch {
+	case local.Head == remote.Head:
 		res.State = StateIdentical
-	} else {
-		// Seed the scratch repository from this machine first: the local history
-		// is a local read, while fetching the same commits back over the wire would
-		// download the repository's whole history for a question about ancestry.
-		// A shallow local checkout only knows its own window of history; without
-		// --update-shallow the fetch reports "shallow roots are not allowed to be
-		// updated" and silently lands no ref at all.
+	case hasCommit(localDir, remote.Head):
+		// This machine already holds the remote head (it was synced from here, or
+		// the branch moved aside): the ancestry question is answered locally. A
+		// fetch would download a large repository's whole history to re-learn what
+		// the local repository already holds.
+		res.State, res.Ahead, res.Behind, err = Classify(localDir, local.Head, remote.Head)
+		if err != nil {
+			return res, err
+		}
+	default:
+		// The remote has commits this machine lacks: they have to travel.
+		// Seed the scratch repository from the local side first: that is a local
+		// read, while fetching the same commits back over the wire would download
+		// them twice. A shallow local checkout only knows its own window
+		// of history; without --update-shallow the fetch reports "shallow roots
+		// are not allowed to be updated" and silently lands no ref at all.
 		if _, err := gitOutput(scratch, "fetch", "--quiet", "--update-shallow", localDir, local.Head); err != nil {
 			return res, fmt.Errorf("seed local commit %s: %w", local.Head, err)
 		}
-		// If this machine already has the remote head (it was synced from here, or
-		// the branch moved aside), the ancestry question is answered locally: a
-		// fetch would download the repository's whole history to re-learn what the
-		// local repository already holds.
-		switch {
-		case hasCommit(localDir, remote.Head):
-			res.State, res.Ahead, res.Behind, err = Classify(localDir, local.Head, remote.Head)
-		default:
-			// Otherwise the remote is ahead of, or diverged from, what is known
-			// here: those commits really have to travel.
-			if o.Fetcher == nil {
-				return res, fmt.Errorf("gitp2p sync: Fetcher is required when the two HEADs differ")
-			}
-			if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
-				return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
-			}
-			res.State, res.Ahead, res.Behind, err = Classify(scratch, local.Head, remote.Head)
+		if o.Fetcher == nil {
+			return res, fmt.Errorf("gitp2p sync: Fetcher is required when the two HEADs differ")
 		}
+		if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
+			return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
+		}
+		res.State, res.Ahead, res.Behind, err = Classify(scratch, local.Head, remote.Head)
 		if err != nil {
 			return res, err
 		}
@@ -410,22 +412,30 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	defer func() {
 		_, _ = gitOutput(localDir, "update-ref", "-d", "refs/gitp2p/snap")
 	}()
-	if _, err := gitOutput(scratch, "fetch", "--quiet", "--update-shallow", localDir, "refs/gitp2p/snap:refs/gitp2p/snap"); err != nil {
-		return res, fmt.Errorf("seed snapshot commit: %w", err)
-	}
-	// The bundle excludes what the remote already has, so its prerequisite has to
-	// be in the scratch repository. When the history was classified locally that
-	// prerequisite was never fetched — bring it in now, and only now that
-	// something is actually being sent.
-	if !hasCommit(scratch, remote.Head) && o.Fetcher != nil {
-		if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
-			return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
+
+	// The bundle is cut where both ends of the comparison already are. When this
+	// checkout holds the remote head — the ordinary case — that is the checkout
+	// itself: one `bundle create` and nothing else. Seeding a scratch repository
+	// instead would carry the whole history of a large repository across for a
+	// handful of changed files.
+	builder := localDir
+	if !hasCommit(localDir, remote.Head) {
+		// The remote is ahead or diverged: its commits came over the wire into the
+		// scratch repository, and the bundle is cut there, next to them.
+		if _, err := gitOutput(scratch, "fetch", "--quiet", "--update-shallow", localDir, "+refs/gitp2p/snap:refs/gitp2p/snap"); err != nil {
+			return res, fmt.Errorf("seed snapshot commit: %w", err)
 		}
+		if !hasCommit(scratch, remote.Head) && o.Fetcher != nil {
+			if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
+				return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
+			}
+		}
+		builder = scratch
 	}
 
 	bundlePath := filepath.Join(scratch, "sync.bundle")
 	bundleArgs := []string{"bundle", "create", bundlePath, "refs/gitp2p/snap", "--not", remote.Head}
-	if _, err := gitOutput(scratch, bundleArgs...); err != nil {
+	if _, err := gitOutput(builder, bundleArgs...); err != nil {
 		return res, fmt.Errorf("create bundle: %w", err)
 	}
 	defer os.Remove(bundlePath)
@@ -627,7 +637,7 @@ func cacheBundle(localDir, head string, tips []string, tempDir string) (path str
 	// cache holds from some other history says nothing about what is missing here.
 	known := make([]string, 0, len(tips))
 	for _, tip := range tips {
-		if tip != "" && exec.Command("git", "-C", localDir, "cat-file", "-e", tip+"^{commit}").Run() == nil {
+		if tip != "" && exec.Command("git", append(safeDirArgs(localDir), "-C", localDir, "cat-file", "-e", tip+"^{commit}")...).Run() == nil {
 			known = append(known, tip)
 		}
 	}

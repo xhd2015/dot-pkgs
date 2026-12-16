@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -70,8 +71,23 @@ func Classify(scratch, localHead, remoteHead string) (State, int, int, error) {
 }
 
 // Status compares the local checkout with the remote one.
-// scratchRepo creates a throwaway repository used only as a fetch target.
-func scratchRepo(parent string) (dir string, cleanup func(), err error) {
+// scratchRepo is the repository that receives objects the local checkout does
+// not have. When persist is set it survives between runs, so a repeated sync
+// fetches only what is new; otherwise it is a throwaway directory next to the
+// caller's temporary files.
+func scratchRepo(parent, persist string) (dir string, cleanup func(), err error) {
+	if persist != "" {
+		if err := os.MkdirAll(persist, 0o755); err != nil {
+			return "", nil, fmt.Errorf("gitp2p: scratch dir: %w", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(persist, "HEAD")); statErr == nil {
+			return persist, func() {}, nil
+		}
+		if _, err := gitOutput(persist, "init", "--quiet", "."); err != nil {
+			return "", nil, fmt.Errorf("gitp2p: init scratch repo: %w", err)
+		}
+		return persist, func() {}, nil
+	}
 	d, err := os.MkdirTemp(parent, "gitp2p-")
 	if err != nil {
 		return "", nil, fmt.Errorf("gitp2p: temp dir: %w", err)
@@ -94,6 +110,20 @@ func divergedCounts(scratch, a, b string) (ahead, behind int) {
 	return ahead, behind
 }
 
+// safeDirArgs exempts dir from git's ownership check. Git refuses a repository
+// owned by another user ("dubious ownership"), and this bridge runs as root over
+// checkouts that belong to the user it serves — reachable from git 2.35 on,
+// where safe.directory became mandatory.
+func safeDirArgs(dir string) []string {
+	if dir == "" {
+		return nil
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	return []string{"-c", "safe.directory=" + dir}
+}
+
 func gitOutput(dir string, args ...string) (string, error) {
 	return gitOutputEnv(dir, nil, args...)
 }
@@ -106,7 +136,7 @@ func gitOutputTimeout(dir string, timeout time.Duration, args ...string) (string
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	full := append([]string{"-C", dir}, args...)
+	full := append(append(safeDirArgs(dir), "-C", dir), args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
 	out, err := cmd.Output()
 	if err != nil {
@@ -124,7 +154,7 @@ func gitOutputTimeout(dir string, timeout time.Duration, args ...string) (string
 // gitOutputEnv runs git with extra environment (the snapshot uses a throwaway
 // GIT_INDEX_FILE so the checkout's own index is never touched).
 func gitOutputEnv(dir string, env map[string]string, args ...string) (string, error) {
-	full := append([]string{"-C", dir}, args...)
+	full := append(append(safeDirArgs(dir), "-C", dir), args...)
 	cmd := exec.Command("git", full...)
 	if len(env) > 0 {
 		cmd.Env = os.Environ()

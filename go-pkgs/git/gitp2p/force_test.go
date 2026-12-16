@@ -3,6 +3,7 @@ package gitp2p
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -54,15 +55,12 @@ func TestForceReplacesRemoteEditsAndBacksUp(t *testing.T) {
 		t.Fatal("force should have removed the remote-only untracked file")
 	}
 
-	// 3. The backup holds exactly the pre-sync state.
-	backupContent, err := os.ReadFile(filepath.Join(backup.Path, "mod.txt"))
-	if err != nil {
-		t.Fatalf("read backup: %v", err)
+	// 3. The backup holds exactly the pre-sync state. Its worktree is registered
+	// without a checkout, so the content is read from the branch.
+	if got := strings.TrimSpace(gitT(t, remote, "show", backup.Branch+":mod.txt")); got != "remote version" {
+		t.Fatalf("backup mod.txt = %q, want the pre-sync content", got)
 	}
-	if string(backupContent) != "remote version\n" {
-		t.Fatalf("backup mod.txt = %q, want the pre-sync content", backupContent)
-	}
-	if _, err := os.Stat(filepath.Join(backup.Path, "remote-scratch.txt")); err != nil {
+	if _, err := gitOutput(remote, "cat-file", "-e", backup.Branch+":remote-scratch.txt"); err != nil {
 		t.Fatalf("backup lost the remote-only file: %v", err)
 	}
 	// The reported discard list names what was replaced.
@@ -105,9 +103,24 @@ func TestBackupDiffEqualsPreSyncStatus(t *testing.T) {
 			t.Fatalf("backup diff %v does not mention %s (pre-sync status: %q)", diffPaths, want, preStatus)
 		}
 	}
-	// The backup worktree itself is clean: the content is committed, not loose.
+	// The backup worktree is registered without a checkout: nothing is written
+	// out until someone restores it — and then it is clean, because the content
+	// is committed, not loose.
+	entries, err := os.ReadDir(backup.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != ".git" {
+			t.Fatalf("backup worktree should not be checked out: %s present", e.Name())
+		}
+	}
+	cmd := exec.Command("git", "-C", backup.Path, "checkout", "-f")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("restoring the backup worktree: %v: %s", err, out)
+	}
 	if got := statusPorcelain(t, backup.Path); got != "" {
-		t.Fatalf("backup worktree is not clean: %q", got)
+		t.Fatalf("backup worktree after checkout is not clean: %q", got)
 	}
 	// Its parent is the commit the checkout was on.
 	if got, want := strings.TrimSpace(gitT(t, remote, "rev-parse", backup.Branch+"^")), backup.Head; got != want {
