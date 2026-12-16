@@ -125,10 +125,21 @@ type SyncOptions struct {
 	// another machine) cannot silently take it over.
 	Source string
 	Host   string
+	// OnStage, when set, is called as Sync reaches each milestone, with the
+	// result filled in as far as it goes. Stage is one of "init", "local",
+	// "classified" or "sending". A CLI uses it to print progress while the work
+	// is still going instead of after everything finished.
+	OnStage func(stage string, res SyncResult)
 	// Origin overrides the local remote.origin.url (defaults to reading it).
 	Origin string
 	// Branch overrides the local branch name (defaults to reading it).
 	Branch string
+}
+
+func (o SyncOptions) stage(name string, res SyncResult) {
+	if o.OnStage != nil {
+		o.OnStage(name, res)
+	}
 }
 
 // SyncResult describes what Sync did (or would do, in dry-run mode).
@@ -282,6 +293,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		if strings.TrimSpace(remote.Path) != "" {
 			remotePath = remote.Path
 		}
+		o.stage("init", res)
 	}
 
 	local, err := TakeSnapshot(localDir, SnapshotOptions{
@@ -293,6 +305,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		return res, err
 	}
 	res.Local = local
+	o.stage("local", res)
 
 	// ---- layer 1: history -------------------------------------------------
 	scratch, cleanup, err := scratchRepo(o.TempDir, o.ScratchDir)
@@ -396,6 +409,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	if o.Force {
 		res.Action = "force+" + res.Action
 	}
+	o.stage("classified", res)
 
 	// ---- build the payload ------------------------------------------------
 	snapCommit, err := snapshotCommit(localDir, local)
@@ -457,6 +471,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	if o.DryRun {
 		return res, nil
 	}
+	o.stage("sending", res)
 
 	bundle, err := os.ReadFile(bundlePath)
 	if err != nil {

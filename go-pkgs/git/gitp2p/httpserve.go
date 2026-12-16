@@ -104,14 +104,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// the git protocol endpoints need the git directory. The worktree handlers
 	// resolve the path themselves: they only learn which user to expand "~" for
 	// after reading their request body.
-	if kind == endpointSync || kind == endpointFacts || kind == endpointInit || kind == endpointClaim {
+	if kind == endpointSync || kind == endpointSyncStream || kind == endpointFacts ||
+		kind == endpointInit || kind == endpointInitStream || kind == endpointClaim {
 		switch kind {
 		case endpointFacts:
 			h.serveFacts(w, r, encoded)
 		case endpointInit:
 			h.serveInit(w, r, encoded)
+		case endpointInitStream:
+			h.serveInitStream(w, r, encoded)
 		case endpointClaim:
 			h.serveClaim(w, r, encoded)
+		case endpointSyncStream:
+			h.serveSyncStream(w, r, encoded)
 		default:
 			h.serveSync(w, r, encoded)
 		}
@@ -392,6 +397,17 @@ func writeMappingError(w http.ResponseWriter, err error) {
 
 // serveInit turns an empty or missing path into a worktree of a cache repository.
 func (h *handler) serveInit(w http.ResponseWriter, r *http.Request, encoded string) {
+	h.serveInitWith(w, r, encoded, false)
+}
+
+// serveInitStream is the init request answered with Server-Sent Events: the
+// worktree step arrives as soon as it exists, before the rest of the sync asks
+// the checkout for its state.
+func (h *handler) serveInitStream(w http.ResponseWriter, r *http.Request, encoded string) {
+	h.serveInitWith(w, r, encoded, true)
+}
+
+func (h *handler) serveInitWith(w http.ResponseWriter, r *http.Request, encoded string, stream bool) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -422,9 +438,32 @@ func (h *handler) serveInit(w http.ResponseWriter, r *http.Request, encoded stri
 	}
 	defer unlock()
 
+	var events *sseResponse
+	if stream {
+		events = newSSEResponse(w)
+		if events == nil {
+			http.Error(w, "streaming not supported", http.StatusInternalServerError)
+			return
+		}
+	}
 	res, err := EnsureWorktree(cache, req)
 	if err != nil {
+		if events != nil {
+			events.fail(err.Error(), false)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	if events != nil {
+		events.step("worktree", map[string]any{
+			"path":     res.Path,
+			"branch":   res.Branch,
+			"detached": res.Detached,
+			"created":  res.Created,
+			"warning":  res.Warning,
+		})
+		events.done(res)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -434,6 +473,17 @@ func (h *handler) serveInit(w http.ResponseWriter, r *http.Request, encoded stri
 // serveSync accepts a multipart request: a "meta" JSON part describing where to
 // land and one "bundle" part holding the git objects.
 func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, encoded string) {
+	h.serveSyncWith(w, r, encoded, false)
+}
+
+// serveSyncStream is the same request as serveSync, answered with Server-Sent
+// Events: the steps of the apply arrive as they happen, the last frame carries
+// the document the JSON endpoint returns.
+func (h *handler) serveSyncStream(w http.ResponseWriter, r *http.Request, encoded string) {
+	h.serveSyncWith(w, r, encoded, true)
+}
+
+func (h *handler) serveSyncWith(w http.ResponseWriter, r *http.Request, encoded string, stream bool) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -539,13 +589,32 @@ func (h *handler) serveSync(w http.ResponseWriter, r *http.Request, encoded stri
 		return
 	}
 
+	var events *sseResponse
+	if stream {
+		events = newSSEResponse(w)
+		if events == nil {
+			http.Error(w, "streaming not supported", http.StatusInternalServerError)
+			return
+		}
+		opts.OnStep = func(name string, fields map[string]any) { events.step(name, fields) }
+	}
+
 	res, err := ApplyBundle(opts)
 	if err != nil {
+		if events != nil {
+			_, isConflict := err.(*ConflictError)
+			events.fail(err.Error(), isConflict)
+			return
+		}
 		code := http.StatusInternalServerError
 		if _, isConflict := err.(*ConflictError); isConflict {
 			code = http.StatusConflict
 		}
 		http.Error(w, err.Error(), code)
+		return
+	}
+	if events != nil {
+		events.done(res)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -605,8 +674,10 @@ const (
 	endpointUploadPack endpointKind = iota
 	endpointInfoRefs
 	endpointSync
+	endpointSyncStream
 	endpointFacts
 	endpointInit
+	endpointInitStream
 	endpointClaim
 )
 
@@ -621,6 +692,14 @@ func splitEndpoint(path string) (encoded string, kind endpointKind, ok bool) {
 	}
 	if len(segs) >= 3 && segs[len(segs)-2] == "info" && segs[len(segs)-1] == "refs" {
 		return segs[len(segs)-3], endpointInfoRefs, true
+	}
+	if len(segs) >= 3 && segs[len(segs)-1] == "stream" {
+		switch segs[len(segs)-2] {
+		case "sync":
+			return segs[len(segs)-3], endpointSyncStream, true
+		case "init":
+			return segs[len(segs)-3], endpointInitStream, true
+		}
 	}
 	switch segs[len(segs)-1] {
 	case "git-upload-pack", "upload-pack":

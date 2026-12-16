@@ -40,6 +40,17 @@ type ApplyOptions struct {
 	// this the working tree and the worktree's git dir (FETCH_HEAD, index, logs)
 	// are left root-owned and the user cannot run git or edit a file there.
 	User string
+	// OnStep, when set, is called with each step of the apply as it happens, so
+	// a streaming response can report progress while the work is still going.
+	// The second argument carries the fields describing that step.
+	OnStep func(name string, fields map[string]any)
+}
+
+// onStep notifies the apply's step listener, when there is one.
+func (o ApplyOptions) onStep(name string, fields map[string]any) {
+	if o.OnStep != nil {
+		o.OnStep(name, fields)
+	}
 }
 
 // Discarded records what a forced sync destroyed, so it can be reported.
@@ -149,12 +160,24 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		if extra, extraErr := forceRemovals(o.Dir, o.Ignored); extraErr == nil {
 			res.Discarded.Files = extra
 		}
+		o.onStep("discard", map[string]any{
+			"commits": res.Discarded.Commits,
+			"paths":   res.Discarded.Paths,
+			"files":   res.Discarded.Files,
+		})
 		if !o.NoBackup {
 			backup, backupErr := CreateBackup(o.Dir)
 			if backupErr != nil {
 				return res, fmt.Errorf("apply: refusing to force without a backup: %w", backupErr)
 			}
 			res.Backup = &backup
+			o.onStep("backup", map[string]any{
+				"path":     backup.Path,
+				"branch":   backup.Branch,
+				"paths":    backup.Paths,
+				"snapshot": backup.Snapshot,
+				"recovery": backup.RecoveryLines(),
+			})
 		}
 	}
 
@@ -232,6 +255,12 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		return res, fmt.Errorf("apply: record last sync: %w", err)
 	}
 	res.Ms = time.Since(start).Milliseconds()
+	o.onStep("applied", map[string]any{
+		"action": res.Action,
+		"head":   res.HeadAfter,
+		"paths":  res.Paths,
+		"ms":     res.Ms,
+	})
 	handBackOwnership(o)
 	recordOwner(o)
 	return res, nil
