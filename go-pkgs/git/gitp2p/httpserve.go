@@ -221,7 +221,6 @@ func (h *handler) serveReposList(w http.ResponseWriter, r *http.Request, stream 
 		http.Error(w, "streaming not supported", http.StatusInternalServerError)
 		return
 	}
-	events.log(fmt.Sprintf("cache root %s  %d repo(s)", doc.CacheRoot, len(doc.Repos)))
 	children := make([]string, 0, len(doc.Repos))
 	for _, repo := range doc.Repos {
 		children = append(children, RepoLine(repo))
@@ -266,9 +265,6 @@ func (h *handler) serveRepoWorktrees(w http.ResponseWriter, r *http.Request, str
 	doc := ReposWorktreesDocument{
 		Schema: 1, Kind: "repos.worktrees", CollectedAt: time.Now().Format(time.RFC3339),
 		CacheRoot: cacheRoot,
-	}
-	if events != nil {
-		events.log(fmt.Sprintf("cache root %s  %d repo(s)", cacheRoot, len(repos)))
 	}
 	totalWorktrees, prunable, locked, failed := 0, 0, 0, 0
 	for i, repo := range repos {
@@ -322,7 +318,11 @@ func (h *handler) serveRepoWorktrees(w http.ResponseWriter, r *http.Request, str
 				events.log(connector + child)
 			}
 			if entry.Error != "" {
-				events.log(prefix + "    " + "error: " + entry.Error)
+				connector := "│   └── "
+				if i == len(repos)-1 {
+					connector = "    └── "
+				}
+				events.log(connector + "error: " + entry.Error)
 			}
 		}
 	}

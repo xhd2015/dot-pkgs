@@ -201,6 +201,12 @@ func RepoLine(repo Repo) string {
 	if repo.CreatedBy != "" {
 		parts = append(parts, "by "+repo.CreatedBy)
 	}
+	if repo.LastUsedAt != "" && repo.LastUsedAt[:10] != repo.CreatedAt[:minInt(10, len(repo.CreatedAt))] {
+		parts = append(parts, "last used "+repo.LastUsedAt[:minInt(16, len(repo.LastUsedAt))])
+	}
+	if repo.LastUser != "" && repo.LastUser != repo.CreatedBy {
+		parts = append(parts, "last user "+repo.LastUser)
+	}
 	if repo.Stale {
 		parts = append(parts, "stale (path gone)")
 	}
@@ -252,6 +258,13 @@ func Tree(root, rootLabel string, children []string) []string {
 		lines = append(lines, connector+child)
 	}
 	return lines
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func firstNonEmptyString(values ...string) string {
