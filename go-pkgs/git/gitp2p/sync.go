@@ -301,17 +301,24 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	if local.Head == remote.Head {
 		res.State = StateIdentical
 	} else {
-		if o.Fetcher == nil {
-			return res, fmt.Errorf("gitp2p sync: Fetcher is required when the two HEADs differ")
-		}
-		if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
-			return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
-		}
+		// Seed the scratch repository from this machine first: the local history
+		// is a local read, while fetching the same commits back over the wire would
+		// download the repository's whole history for a question about ancestry.
 		// A shallow local checkout only knows its own window of history; without
 		// --update-shallow the fetch reports "shallow roots are not allowed to be
 		// updated" and silently lands no ref at all.
 		if _, err := gitOutput(scratch, "fetch", "--quiet", "--update-shallow", localDir, local.Head); err != nil {
 			return res, fmt.Errorf("seed local commit %s: %w", local.Head, err)
+		}
+		// Only what the local side could not answer has to come from the server
+		// (the remote is ahead of, or diverged from, what this machine knows).
+		if !hasCommit(scratch, remote.Head) {
+			if o.Fetcher == nil {
+				return res, fmt.Errorf("gitp2p sync: Fetcher is required when the two HEADs differ")
+			}
+			if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
+				return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
+			}
 		}
 		res.State, res.Ahead, res.Behind, err = Classify(scratch, local.Head, remote.Head)
 		if err != nil {

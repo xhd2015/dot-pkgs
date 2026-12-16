@@ -1590,3 +1590,58 @@ func TestSeededSnapshotSeesARacyChange(t *testing.T) {
 		t.Fatalf("a same-second same-size change was missed: %q (index_from=%s)", got, snap.IndexFrom)
 	}
 }
+
+// countingFetcher records how often the history had to come over the wire.
+type countingFetcher struct {
+	inner Fetcher
+	calls int
+}
+
+func (c *countingFetcher) Fetch(ctx context.Context, remotePath, sha, dstDir string) error {
+	c.calls++
+	return c.inner.Fetch(ctx, remotePath, sha, dstDir)
+}
+
+// TestHistoryComesFromTheLocalRepoWhenItCan: when the remote head is an ancestor
+// of the local head, the answer is in this machine's own history — fetching it
+// back over the wire would download the repository's whole history.
+func TestHistoryComesFromTheLocalRepoWhenItCan(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "mod.txt", "ahead\n")
+	gitT(t, local, "add", "-A")
+	gitT(t, local, "commit", "-q", "-m", "ahead")
+
+	fetcher := &countingFetcher{inner: localFetcher{dir: remote}}
+	opts := syncOpts(local, remote, &dirUploader{dir: remote})
+	opts.Fetcher = fetcher
+	res, err := Sync(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if res.State != StateAhead {
+		t.Fatalf("state = %v, want ahead", res.State)
+	}
+	if fetcher.calls != 0 {
+		t.Fatalf("the remote was fetched %d time(s) although the local history had the answer", fetcher.calls)
+	}
+}
+
+// TestHistoryIsFetchedWhenTheRemoteIsAhead: the remote's commits are not known
+// here, so they do have to travel.
+func TestHistoryIsFetchedWhenTheRemoteIsAhead(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, remote, "mod.txt", "remote ahead\n")
+	gitT(t, remote, "add", "-A")
+	gitT(t, remote, "commit", "-q", "-m", "remote ahead")
+
+	fetcher := &countingFetcher{inner: localFetcher{dir: remote}}
+	opts := syncOpts(local, remote, &dirUploader{dir: remote})
+	opts.Fetcher = fetcher
+	res, err := Sync(context.Background(), opts)
+	if err == nil {
+		t.Fatalf("expected a refusal, got %+v", res)
+	}
+	if fetcher.calls == 0 {
+		t.Fatal("the remote history was never fetched")
+	}
+}
