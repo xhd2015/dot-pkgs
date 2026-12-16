@@ -310,17 +310,24 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		if _, err := gitOutput(scratch, "fetch", "--quiet", "--update-shallow", localDir, local.Head); err != nil {
 			return res, fmt.Errorf("seed local commit %s: %w", local.Head, err)
 		}
-		// Only what the local side could not answer has to come from the server
-		// (the remote is ahead of, or diverged from, what this machine knows).
-		if !hasCommit(scratch, remote.Head) {
+		// If this machine already has the remote head (it was synced from here, or
+		// the branch moved aside), the ancestry question is answered locally: a
+		// fetch would download the repository's whole history to re-learn what the
+		// local repository already holds.
+		switch {
+		case hasCommit(localDir, remote.Head):
+			res.State, res.Ahead, res.Behind, err = Classify(localDir, local.Head, remote.Head)
+		default:
+			// Otherwise the remote is ahead of, or diverged from, what is known
+			// here: those commits really have to travel.
 			if o.Fetcher == nil {
 				return res, fmt.Errorf("gitp2p sync: Fetcher is required when the two HEADs differ")
 			}
 			if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
 				return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
 			}
+			res.State, res.Ahead, res.Behind, err = Classify(scratch, local.Head, remote.Head)
 		}
-		res.State, res.Ahead, res.Behind, err = Classify(scratch, local.Head, remote.Head)
 		if err != nil {
 			return res, err
 		}
@@ -346,6 +353,15 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		}
 	default:
 		return res, fmt.Errorf("gitp2p sync: cannot relate %s to %s (no common history)", local.Head, remote.Head)
+	}
+
+	// The bundle excludes what the remote already has, so its prerequisite has to
+	// be in the scratch repository. Classifying locally (above) did not put it
+	// there; fetch it now, and only now that something is actually being sent.
+	if !hasCommit(scratch, remote.Head) && o.Fetcher != nil {
+		if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
+			return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
+		}
 	}
 
 	// ---- layer 2: files ---------------------------------------------------

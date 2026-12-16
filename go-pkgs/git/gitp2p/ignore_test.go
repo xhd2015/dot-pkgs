@@ -1645,3 +1645,61 @@ func TestHistoryIsFetchedWhenTheRemoteIsAhead(t *testing.T) {
 		t.Fatal("the remote history was never fetched")
 	}
 }
+
+// TestHistoryKnownLocallyNeedsNoFetch: when this machine already holds the
+// remote head (a branch moved aside, a previous sync), the ancestry question is
+// answered without downloading the repository again.
+func TestHistoryKnownLocallyNeedsNoFetch(t *testing.T) {
+	local, remote := pair(t)
+	// A commit the remote is on, which this checkout also has (it is where the
+	// clone came from) but is no longer its HEAD.
+	writeFile(t, local, "mod.txt", "remote side\n")
+	gitT(t, local, "add", "-A")
+	gitT(t, local, "commit", "-q", "-m", "remote ahead")
+	remoteHead := strings.TrimSpace(gitT(t, local, "rev-parse", "HEAD"))
+	gitT(t, remote, "fetch", "-q", local, remoteHead)
+	gitT(t, remote, "reset", "-q", "--hard", remoteHead)
+	// Move the local branch back: the remote head is now an ancestor of a commit
+	// this repo knows, so "behind" is a local question.
+	gitT(t, local, "reset", "-q", "--hard", "HEAD~1")
+
+	fetcher := &countingFetcher{inner: localFetcher{dir: remote}}
+	opts := syncOpts(local, remote, &dirUploader{dir: remote})
+	opts.Fetcher = fetcher
+	res, err := Sync(context.Background(), opts)
+	if err == nil {
+		t.Fatalf("expected the behind refusal, got %+v", res)
+	}
+	if _, ok := err.(*ConflictError); !ok {
+		t.Fatalf("error = %T %v", err, err)
+	}
+	if fetcher.calls != 0 {
+		t.Fatalf("the remote history was fetched %d time(s) although this repo knows it", fetcher.calls)
+	}
+}
+
+// TestHistoryDivergedStillFetches: a branch this machine has never seen has to
+// come over the wire before it can be compared — and before force sends anything.
+func TestHistoryDivergedStillFetches(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "mod.txt", "local side\n")
+	gitT(t, local, "add", "-A")
+	gitT(t, local, "commit", "-q", "-m", "local ahead")
+	writeFile(t, remote, "mod.txt", "remote side\n")
+	gitT(t, remote, "add", "-A")
+	gitT(t, remote, "commit", "-q", "-m", "remote ahead")
+
+	fetcher := &countingFetcher{inner: localFetcher{dir: remote}}
+	opts := syncOpts(local, remote, &dirUploader{dir: remote})
+	opts.Fetcher = fetcher
+	_, err := Sync(context.Background(), opts)
+	if err == nil {
+		t.Fatal("expected a diverged refusal")
+	}
+	if _, ok := err.(*ConflictError); !ok {
+		t.Fatalf("error = %T %v", err, err)
+	}
+	if fetcher.calls == 0 {
+		t.Fatal("a branch this machine has never seen must be fetched")
+	}
+}
