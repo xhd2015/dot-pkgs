@@ -45,6 +45,12 @@ func (s *sseResponse) step(name string, fields map[string]any) {
 	s.send(data)
 }
 
+// log sends one finished line for the client to print as it is: the listing
+// commands render their tree server-side, so the client stays a pipe.
+func (s *sseResponse) log(line string) {
+	s.send(map[string]any{"type": "log", "message": line, "verbatim": true})
+}
+
 // done closes the stream with the full result document the JSON endpoints
 // return.
 func (s *sseResponse) done(response any) {

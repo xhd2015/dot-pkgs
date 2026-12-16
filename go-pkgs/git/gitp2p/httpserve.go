@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 // HTTPOptions configures NewHTTPHandler.
@@ -91,6 +92,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case strings.HasSuffix(r.URL.Path, "/_cache/fetch"):
 		h.serveCacheFetch(w, r)
+		return
+	// Repository registry endpoints: the cache root is the subject, so these
+	// carry no repository in the path either.
+	case strings.HasSuffix(r.URL.Path, "/_repos/list"):
+		h.serveReposList(w, r, false)
+		return
+	case strings.HasSuffix(r.URL.Path, "/_repos/list/stream"):
+		h.serveReposList(w, r, true)
+		return
+	case strings.HasSuffix(r.URL.Path, "/_repos/worktrees"):
+		h.serveRepoWorktrees(w, r, false)
+		return
+	case strings.HasSuffix(r.URL.Path, "/_repos/worktrees/stream"):
+		h.serveRepoWorktrees(w, r, true)
 		return
 	}
 
@@ -182,6 +197,175 @@ func (h *handler) serveFacts(w http.ResponseWriter, r *http.Request, encoded str
 	if err := json.NewEncoder(w).Encode(facts); err != nil {
 		h.opts.Warnf("gitp2p: write facts response: %v", err)
 	}
+}
+
+// serveReposList reports the registry: every cache this host knows about, where
+// it came from and when. It is the record a rebuilt machine is restored from.
+func (h *handler) serveReposList(w http.ResponseWriter, r *http.Request, stream bool) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	cacheRoot := h.opts.CacheRoot
+	doc, err := BuildReposDocument(cacheRoot)
+	if err != nil {
+		writeEndpointError(w, stream, err)
+		return
+	}
+	if !stream {
+		writeJSONResponse(w, doc)
+		return
+	}
+	events := newSSEResponse(w)
+	if events == nil {
+		http.Error(w, "streaming not supported", http.StatusInternalServerError)
+		return
+	}
+	events.log(fmt.Sprintf("cache root %s  %d repo(s)", doc.CacheRoot, len(doc.Repos)))
+	children := make([]string, 0, len(doc.Repos))
+	for _, repo := range doc.Repos {
+		children = append(children, RepoLine(repo))
+	}
+	for _, line := range Tree(doc.CacheRoot, fmt.Sprintf("%d repo(s)", len(doc.Repos)), children) {
+		events.log(line)
+	}
+	stale, noOrigin := 0, 0
+	for _, repo := range doc.Repos {
+		if repo.Stale {
+			stale++
+		}
+		if repo.Origin == "" && repo.Normalized == "" {
+			noOrigin++
+		}
+	}
+	events.log(fmt.Sprintf("state   %d repo(s) · %d stale · %d without origin", len(doc.Repos), stale, noOrigin))
+	events.done(doc)
+}
+
+// serveRepoWorktrees reports the registry merged with what git says right now:
+// the registry knows where a cache came from, only git knows who is checked out.
+func (h *handler) serveRepoWorktrees(w http.ResponseWriter, r *http.Request, stream bool) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	cacheRoot := h.opts.CacheRoot
+	repos, err := LoadRepos(cacheRoot)
+	if err != nil {
+		writeEndpointError(w, stream, err)
+		return
+	}
+	var events *sseResponse
+	if stream {
+		events = newSSEResponse(w)
+		if events == nil {
+			http.Error(w, "streaming not supported", http.StatusInternalServerError)
+			return
+		}
+	}
+	doc := ReposWorktreesDocument{
+		Schema: 1, Kind: "repos.worktrees", CollectedAt: time.Now().Format(time.RFC3339),
+		CacheRoot: cacheRoot,
+	}
+	if events != nil {
+		events.log(fmt.Sprintf("cache root %s  %d repo(s)", cacheRoot, len(repos)))
+	}
+	totalWorktrees, prunable, locked, failed := 0, 0, 0, 0
+	for i, repo := range repos {
+		entry := RepoWorktrees{Repo: repo}
+		children := []string{}
+		switch {
+		case repo.Stale:
+			entry.Error = "path does not exist"
+		default:
+			worktrees, err := ListWorktrees(repo)
+			if err != nil {
+				entry.Error = err.Error()
+			} else {
+				entry.Worktrees = worktrees
+				for _, wt := range worktrees {
+					children = append(children, WorktreeLine(wt))
+					if !wt.Cache {
+						totalWorktrees++
+					}
+					if wt.Prunable {
+						prunable++
+					}
+					if wt.Locked {
+						locked++
+					}
+				}
+			}
+		}
+		if entry.Error != "" {
+			failed++
+		}
+		doc.Repos = append(doc.Repos, entry)
+		if events != nil {
+			prefix := "├── "
+			if i == len(repos)-1 {
+				prefix = "└── "
+			}
+			events.log(prefix + RepoLine(repo))
+			for j, child := range children {
+				connector := "│   ├── "
+				if i == len(repos)-1 {
+					connector = "    ├── "
+				}
+				if j == len(children)-1 {
+					if i == len(repos)-1 {
+						connector = "    └── "
+					} else {
+						connector = "│   └── "
+					}
+				}
+				events.log(connector + child)
+			}
+			if entry.Error != "" {
+				events.log(prefix + "    " + "error: " + entry.Error)
+			}
+		}
+	}
+	if events != nil {
+		events.log(fmt.Sprintf("state   %d repo(s) · %d worktree(s) · %d prunable · %d locked%s",
+			len(doc.Repos), totalWorktrees, prunable, locked, failedSuffix(failed)))
+		events.done(doc)
+		return
+	}
+	writeJSONResponse(w, doc)
+}
+
+// failedSuffix keeps the state line honest about repositories that could not be
+// inspected, without making the whole listing fail.
+func failedSuffix(failed int) string {
+	if failed == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" · %d error(s)", failed)
+}
+
+func writeJSONResponse(w http.ResponseWriter, doc any) {
+	body, err := WriteJSON(doc)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
+}
+
+// writeEndpointError answers in the shape the caller asked for: an SSE error
+// frame for a stream, a JSON error otherwise.
+func writeEndpointError(w http.ResponseWriter, stream bool, err error) {
+	if stream {
+		if events := newSSEResponse(w); events != nil {
+			events.fail(err.Error(), false)
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusInternalServerError)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 }
 
 // serveCacheHome answers where "~" points for a user, so the client can default

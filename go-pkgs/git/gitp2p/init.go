@@ -55,6 +55,7 @@ type CacheRequest struct {
 	Basename string `json:"basename"` // preferred directory name under the cache root
 	Commit   string `json:"commit"`   // the commit the caller needs to have there
 	User     string `json:"user"`     // whose home to report and whose checkout may be created
+	Branch   string `json:"branch"`   // the branch the caller wants, recorded with a new cache
 }
 
 // CacheInfo is the answer: where the cache is, whether it was just created, the
@@ -130,36 +131,105 @@ type cacheIndex struct {
 	Entries []cacheRecord `json:"entries"`
 }
 
+// cacheRecord is one repository cache: where it came from, when, and who asked
+// for it. The registry exists so a machine can be restored from it — the caches
+// themselves are just directories that a rebuilt pod loses.
 type cacheRecord struct {
+	Name       string `json:"name"`
+	Path       string `json:"path"`
 	Origin     string `json:"origin"`
 	Normalized string `json:"normalized"`
-	Path       string `json:"path"`
 	CreatedAt  string `json:"created_at"`
 	CreatedBy  string `json:"created_by,omitempty"`
+	LastUsedAt string `json:"last_used_at,omitempty"`
+	LastUser   string `json:"last_user,omitempty"`
+	GitVersion string `json:"git_version,omitempty"`
+	Worktrees  int    `json:"worktrees,omitempty"`
+	// Baseline is the branch the cache was created from, when the client named
+	// one: restoring a cache starts by fetching it.
+	Baseline string `json:"baseline,omitempty"`
 }
+
+// indexVersion is the registry format this build writes. Version 1 held only
+// origin/normalized/path/created_at; a version 1 file still reads fine, its
+// missing fields are simply empty.
+const indexVersion = 2
 
 func indexFile(cacheRoot string) string {
 	return filepath.Join(cacheRoot, ".gitp2p-repos.json")
 }
 
+func indexLockFile(cacheRoot string) string {
+	return filepath.Join(cacheRoot, ".gitp2p-repos.lock")
+}
+
 func loadIndex(cacheRoot string) cacheIndex {
-	idx := cacheIndex{Version: 1}
+	idx := cacheIndex{Version: indexVersion}
 	b, err := os.ReadFile(indexFile(cacheRoot))
 	if err != nil {
 		return idx
 	}
 	if err := json.Unmarshal(b, &idx); err != nil {
-		return cacheIndex{Version: 1}
+		return cacheIndex{Version: indexVersion}
+	}
+	if idx.Version == 0 {
+		idx.Version = 1
 	}
 	return idx
 }
 
 func saveIndex(cacheRoot string, idx cacheIndex) error {
+	idx.Version = indexVersion
 	b, err := json.MarshalIndent(idx, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(indexFile(cacheRoot), append(b, '\n'), 0o644)
+	// Write beside the target and rename: a reader never sees half a registry,
+	// and a crashed writer leaves the previous one intact.
+	tmp, err := os.CreateTemp(cacheRoot, ".gitp2p-repos-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(append(b, '\n')); err != nil {
+		tmp.Close()
+		os.Remove(name)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Chmod(name, 0o644); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, indexFile(cacheRoot)); err != nil {
+		os.Remove(name)
+		return err
+	}
+	return nil
+}
+
+// withIndexLock runs fn while holding the registry lock: several users can sync
+// at once, and each one reads the registry, adds its repository and writes it
+// back — without the lock the last writer would drop the others.
+func withIndexLock(cacheRoot string, fn func() error) error {
+	if err := os.MkdirAll(cacheRoot, 0o775); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(indexLockFile(cacheRoot), os.O_CREATE|os.O_RDWR, 0o664)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := lockFile(lock); err != nil {
+		// A filesystem without flock (some network mounts) still gets the
+		// write: losing an entry is better than failing a sync.
+		return fn()
+	}
+	defer unlockFile(lock)
+	return fn()
 }
 
 // repoOrigin reads a checkout's (or bare repository's) configured origin URL.
@@ -228,6 +298,7 @@ func LookupCache(cacheRoot string, req CacheRequest) (CacheInfo, error) {
 		}
 		info.Cache = rec.Path
 		info.Reused = true
+		markCacheUsed(cacheRoot, rec.Path, req.User)
 		if req.Commit != "" {
 			info.HasCommit = hasCommit(rec.Path, req.Commit)
 		}
@@ -244,7 +315,7 @@ func LookupCache(cacheRoot string, req CacheRequest) (CacheInfo, error) {
 			info.HasCommit = hasCommit(dir, req.Commit)
 		}
 		info.Tips = cacheTips(dir)
-		recordCache(cacheRoot, idx, normalized, req.Origin, dir, false)
+		recordCache(cacheRoot, idx, normalized, req.Origin, dir, false, req)
 		return info, nil
 	}
 
@@ -261,18 +332,96 @@ func LookupCache(cacheRoot string, req CacheRequest) (CacheInfo, error) {
 	}
 	info.Cache = target
 	info.Created = true
-	recordCache(cacheRoot, idx, normalized, req.Origin, target, true)
+	recordCache(cacheRoot, idx, normalized, req.Origin, target, true, req)
 	return info, nil
 }
 
-func recordCache(cacheRoot string, idx cacheIndex, normalized, rawOrigin, path string, created bool) {
-	idx.Entries = append(idx.Entries, cacheRecord{
-		Origin:     rawOrigin,
-		Normalized: normalized,
-		Path:       path,
-		CreatedAt:  time.Now().Format(time.RFC3339),
+// recordCache registers a cache, by path: a repository adopted from disk or
+// created for the same origin updates its old entry instead of adding a second
+// one for the same directory.
+func recordCache(cacheRoot string, _ cacheIndex, normalized, rawOrigin, path string, created bool, req CacheRequest) {
+	now := time.Now().Format(time.RFC3339)
+	_ = withIndexLock(cacheRoot, func() error {
+		idx := loadIndex(cacheRoot)
+		rec := findRecord(idx, path)
+		if rec == nil {
+			idx.Entries = append(idx.Entries, cacheRecord{
+				Name:       filepath.Base(path),
+				Path:       path,
+				Origin:     rawOrigin,
+				Normalized: normalized,
+				CreatedAt:  now,
+				CreatedBy:  req.User,
+				Baseline:   req.Branch,
+				GitVersion: gitVersionString(),
+			})
+			rec = &idx.Entries[len(idx.Entries)-1]
+		}
+		if rec.Origin == "" {
+			rec.Origin = rawOrigin
+		}
+		if rec.Normalized == "" {
+			rec.Normalized = normalized
+		}
+		if rec.CreatedAt == "" {
+			rec.CreatedAt = now
+		}
+		rec.LastUsedAt = now
+		if req.User != "" {
+			rec.LastUser = req.User
+		}
+		return saveIndex(cacheRoot, idx)
 	})
-	_ = saveIndex(cacheRoot, idx)
+}
+
+// markCacheUsed refreshes last_used_at for a cache that was found through the
+// registry: the entry itself does not change, only the evidence it is alive.
+func markCacheUsed(cacheRoot, path, user string) {
+	now := time.Now().Format(time.RFC3339)
+	_ = withIndexLock(cacheRoot, func() error {
+		idx := loadIndex(cacheRoot)
+		rec := findRecord(idx, path)
+		if rec == nil {
+			return nil
+		}
+		// Rewriting the registry on every sync would be pure churn; minute
+		// resolution is enough to tell "still used" from "abandoned".
+		if sameMinute(rec.LastUsedAt, now) && (user == "" || rec.LastUser == user) {
+			return nil
+		}
+		rec.LastUsedAt = now
+		if user != "" {
+			rec.LastUser = user
+		}
+		return saveIndex(cacheRoot, idx)
+	})
+}
+
+func sameMinute(a, b string) bool {
+	if len(a) < 16 || len(b) < 16 {
+		return false
+	}
+	return a[:16] == b[:16]
+}
+
+// findRecord returns the entry for a cache path.
+func findRecord(idx cacheIndex, path string) *cacheRecord {
+	for i := range idx.Entries {
+		if idx.Entries[i].Path == path {
+			return &idx.Entries[i]
+		}
+	}
+	return nil
+}
+
+// gitVersionString is the git this host runs, recorded with a new cache: a
+// machine restored months later needs to know which git made it.
+func gitVersionString() string {
+	out, err := exec.Command("git", "--version").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "git version "))
 }
 
 func sanitizeBasename(name string) string {
