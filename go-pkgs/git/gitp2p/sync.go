@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // SyncRequest is what the client asks the server to apply. It travels as the
@@ -23,6 +24,14 @@ type SyncRequest struct {
 	User     string   `json:"user,omitempty"`   // expands a leading "~" in Repo
 	Source   string   `json:"source,omitempty"` // this checkout's path, recorded on the remote
 	Host     string   `json:"host,omitempty"`   // and the machine it runs on
+
+	// RemoteTree is what this machine's facts call reported for the remote
+	// checkout, plus the paths it found changed. The server uses them for its
+	// safety gate when a stat-level check confirms nothing moved since; when it
+	// cannot confirm, it takes a full snapshot as before.
+	RemoteTree        string   `json:"remote_tree,omitempty"`
+	RemoteDirty       int      `json:"remote_dirty,omitempty"`
+	RemoteChangedPath []string `json:"remote_changed_paths,omitempty"`
 }
 
 // SyncResponse is the server's report.
@@ -142,6 +151,12 @@ func (o SyncOptions) stage(name string, res SyncResult) {
 	}
 }
 
+// Timing is how long one stage of a sync took, as a caller can show it.
+type Timing struct {
+	Stage string `json:"stage"`
+	Ms    int64  `json:"ms"`
+}
+
 // SyncResult describes what Sync did (or would do, in dry-run mode).
 type SyncResult struct {
 	Local  Snapshot
@@ -168,6 +183,9 @@ type SyncResult struct {
 	Paths   int
 	Noop    bool
 	Applied *SyncResponse
+	// Timings breaks the run down by stage (remote-facts, local-facts, bundle,
+	// apply, claim), so a slow sync can be read instead of guessed at.
+	Timings []Timing
 }
 
 // Sync makes the remote checkout match this machine's, transferring only what
@@ -176,6 +194,16 @@ type SyncResult struct {
 // previous Sync applied there (refs/gitp2p/last-sync).
 func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	var res SyncResult
+	started := time.Now()
+	last := started
+	mark := func(stage string) {
+		now := time.Now()
+		res.Timings = append(res.Timings, Timing{Stage: stage, Ms: now.Sub(last).Milliseconds()})
+		last = now
+	}
+	total := func() {
+		res.Timings = append(res.Timings, Timing{Stage: "total", Ms: time.Since(started).Milliseconds()})
+	}
 	if strings.TrimSpace(o.Local) == "" || strings.TrimSpace(o.Remote) == "" {
 		return res, fmt.Errorf("gitp2p sync: Local and Remote are required")
 	}
@@ -218,6 +246,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	}
 	res.Remote = remote
 	res.Mode = mode
+	mark("remote-facts")
 
 	// Who owns this worktree? Checked before anything travels: two agents on one
 	// machine (or two machines) must not write into the same checkout, and force
@@ -294,6 +323,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 			remotePath = remote.Path
 		}
 		o.stage("init", res)
+		mark("init")
 	}
 
 	local, err := TakeSnapshot(localDir, SnapshotOptions{
@@ -305,6 +335,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		return res, err
 	}
 	res.Local = local
+	mark("local-facts")
 	o.stage("local", res)
 
 	// ---- layer 1: history -------------------------------------------------
@@ -404,6 +435,8 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		if err := o.claim(ctx, remotePath, this, res); err != nil {
 			return res, err
 		}
+		mark("claim")
+		total()
 		return res, nil
 	}
 	if o.Force {
@@ -468,7 +501,9 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	if res.Bytes > maxBytes {
 		return res, fmt.Errorf("gitp2p sync: payload is %d bytes, over the %d byte limit (narrow --exclude)", res.Bytes, maxBytes)
 	}
+	mark("bundle")
 	if o.DryRun {
+		total()
 		return res, nil
 	}
 	o.stage("sending", res)
@@ -477,27 +512,43 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	if err != nil {
 		return res, err
 	}
+	// The remote's snapshot tree travels with the request so the apply can take
+	// its safety gate from it instead of snapshotting the checkout again. The
+	// paths come along for the discard report; a truncated list (MaxPaths) is
+	// sent as nothing, and the server then snapshots as before.
+	var remotePaths []string
+	if len(remote.Changes) == remote.Dirty {
+		for _, c := range remote.Changes {
+			remotePaths = append(remotePaths, c.Path)
+		}
+	}
 	applied, err := o.Uploader.UploadSync(ctx, SyncRequest{
-		Repo:     remotePath,
-		Target:   local.Head,
-		Snapshot: snapCommit,
-		Ignored:  res.EffectiveIgnored,
-		Paths:    local.Dirty,
-		Bytes:    res.Bytes,
-		Force:    o.Force,
-		User:     o.User,
-		Source:   o.Source,
-		Host:     o.Host,
+		Repo:              remotePath,
+		Target:            local.Head,
+		Snapshot:          snapCommit,
+		Ignored:           res.EffectiveIgnored,
+		Paths:             local.Dirty,
+		Bytes:             res.Bytes,
+		Force:             o.Force,
+		User:              o.User,
+		Source:            o.Source,
+		Host:              o.Host,
+		RemoteTree:        remote.Tree,
+		RemoteDirty:       remote.Dirty,
+		RemoteChangedPath: remotePaths,
 	}, bundle)
 	if err != nil {
 		return res, err
 	}
 	res.Applied = &applied
+	mark("apply")
 	// The worktree is ours now; an applied sync already stamped it, but a claim
 	// here keeps the noop path and the applied path identical from the outside.
 	if err := o.claim(ctx, remotePath, this, res); err != nil {
 		return res, err
 	}
+	mark("claim")
+	total()
 	return res, nil
 }
 

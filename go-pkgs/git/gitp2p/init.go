@@ -519,6 +519,11 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 		res.Warning = fmt.Sprintf("branch %q is already checked out elsewhere in %s; created a detached worktree", req.Branch, cacheDir)
 	}
 	res.Created = true
+	// A freshly checked-out worktree has its index stamped in the same second as
+	// every file, so git treats all entries as racily clean and the snapshot the
+	// caller asks for next re-hashes the whole tree (1.9 s instead of 0.2 s on a
+	// 20k-file checkout). Settling the index here costs a few milliseconds.
+	_, _ = gitOutput(req.Target, "update-index", "--refresh")
 	// The worktree's own bookkeeping (HEAD, index, FETCH_HEAD, logs) lives inside
 	// the cache, not in the target directory: git creates it as whoever ran
 	// `worktree add` (root here), and a user working in the checkout would then

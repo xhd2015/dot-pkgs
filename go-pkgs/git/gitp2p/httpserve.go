@@ -584,6 +584,9 @@ func (h *handler) serveSyncWith(w http.ResponseWriter, r *http.Request, encoded 
 	opts.Snapshot = strings.TrimSpace(meta.Snapshot)
 	opts.Ignored = meta.Ignored
 	opts.Force = meta.Force
+	opts.ExpectedTree = strings.TrimSpace(meta.RemoteTree)
+	opts.ExpectedDirty = meta.RemoteDirty
+	opts.ExpectedPaths = meta.RemoteChangedPath
 	if opts.Target == "" || opts.Snapshot == "" {
 		http.Error(w, "target and snapshot are required", http.StatusBadRequest)
 		return

@@ -231,6 +231,7 @@ func addWorktreeAt(cacheDir, path, commit, branch string, res *InitResult) error
 	}
 	if out, err := gitOutput(cacheDir, args[1:]...); err == nil {
 		_ = out
+		refreshWorktreeIndex(path)
 		return nil
 	}
 	if out2, err2 := gitOutput(cacheDir, "worktree", "add", "--quiet", "--detach", path, commit); err2 != nil {
@@ -239,7 +240,15 @@ func addWorktreeAt(cacheDir, path, commit, branch string, res *InitResult) error
 	res.Detached = true
 	res.Branch = ""
 	res.Warning = fmt.Sprintf("branch %q is already checked out elsewhere in %s; created a detached worktree", branch, cacheDir)
+	refreshWorktreeIndex(path)
 	return nil
+}
+
+// refreshWorktreeIndex settles a freshly checked-out worktree's index, so the
+// snapshot the caller asks for next is a stat-only pass instead of re-hashing
+// every file. Best effort: an index git will not refresh is only slower.
+func refreshWorktreeIndex(path string) {
+	_, _ = gitOutput(path, "update-index", "--refresh")
 }
 
 // removeWorktree drops a worktree the operation no longer needs.
