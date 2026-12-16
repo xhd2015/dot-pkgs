@@ -355,15 +355,6 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		return res, fmt.Errorf("gitp2p sync: cannot relate %s to %s (no common history)", local.Head, remote.Head)
 	}
 
-	// The bundle excludes what the remote already has, so its prerequisite has to
-	// be in the scratch repository. Classifying locally (above) did not put it
-	// there; fetch it now, and only now that something is actually being sent.
-	if !hasCommit(scratch, remote.Head) && o.Fetcher != nil {
-		if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
-			return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
-		}
-	}
-
 	// ---- layer 2: files ---------------------------------------------------
 	conflicts := classifyPaths(local, remote)
 	res.Conflicts = conflicts
@@ -422,6 +413,16 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	if _, err := gitOutput(scratch, "fetch", "--quiet", "--update-shallow", localDir, "refs/gitp2p/snap:refs/gitp2p/snap"); err != nil {
 		return res, fmt.Errorf("seed snapshot commit: %w", err)
 	}
+	// The bundle excludes what the remote already has, so its prerequisite has to
+	// be in the scratch repository. When the history was classified locally that
+	// prerequisite was never fetched — bring it in now, and only now that
+	// something is actually being sent.
+	if !hasCommit(scratch, remote.Head) && o.Fetcher != nil {
+		if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
+			return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
+		}
+	}
+
 	bundlePath := filepath.Join(scratch, "sync.bundle")
 	bundleArgs := []string{"bundle", "create", bundlePath, "refs/gitp2p/snap", "--not", remote.Head}
 	if _, err := gitOutput(scratch, bundleArgs...); err != nil {

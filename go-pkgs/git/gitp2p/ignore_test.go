@@ -1703,3 +1703,43 @@ func TestHistoryDivergedStillFetches(t *testing.T) {
 		t.Fatal("a branch this machine has never seen must be fetched")
 	}
 }
+
+// TestNoopNeverFetchesTheRemote: an identical checkout must not touch the network
+// for history at all — a stray fetch here downloads a large repository to answer
+// nothing.
+func TestNoopNeverFetchesTheRemote(t *testing.T) {
+	local, remote := pair(t)
+	fetcher := &countingFetcher{inner: localFetcher{dir: remote}}
+	opts := syncOpts(local, remote, &dirUploader{dir: remote})
+	opts.Fetcher = fetcher
+	res, err := Sync(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if !res.Noop {
+		t.Fatalf("action = %q, want noop", res.Action)
+	}
+	if fetcher.calls != 0 {
+		t.Fatalf("a noop fetched the remote %d time(s)", fetcher.calls)
+	}
+}
+
+// TestFilesOnlySyncSeedsFromTheLocalRepo: same head, dirty files — the payload's
+// prerequisite comes with the snapshot ref, so still no separate remote fetch.
+func TestFilesOnlySyncSeedsFromTheLocalRepo(t *testing.T) {
+	local, remote := pair(t)
+	writeFile(t, local, "mod.txt", "changed\n")
+	fetcher := &countingFetcher{inner: localFetcher{dir: remote}}
+	opts := syncOpts(local, remote, &dirUploader{dir: remote})
+	opts.Fetcher = fetcher
+	res, err := Sync(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if res.Action != "files" {
+		t.Fatalf("action = %q, want files", res.Action)
+	}
+	if fetcher.calls != 0 {
+		t.Fatalf("a files-only sync fetched the remote history %d time(s)", fetcher.calls)
+	}
+}
