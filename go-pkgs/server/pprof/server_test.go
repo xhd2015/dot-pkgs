@@ -101,3 +101,41 @@ func TestPprofCanceledTimedCaptureStops(t *testing.T) {
 		}
 	})
 }
+
+func TestPprofMemoryDeltaUsesConfiguredHandlerAndSwitch(t *testing.T) {
+	paths := Paths{ProfilePrefix: "/collect"}
+	mux := http.NewServeMux()
+	sw := NewMemorySwitch(false)
+	var calls []string
+	if err := Register(mux, ServerConfig{Paths: paths, Switch: sw, MemoryDeltaHandler: func(name string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls = append(calls, name+":"+r.URL.Query().Get("seconds"))
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	heap := paths.CapturePath("heap")
+	if rec := profileRequest(mux, http.MethodGet, heap+"?seconds=90", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("disabled heap interval returned HTTP %d", rec.Code)
+	}
+	if err := sw.SetEnabled(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{heap + "?seconds=", heap + "?seconds=0", heap + "?seconds=3601", paths.CapturePath("block") + "?seconds=90"} {
+		if rec := profileRequest(mux, http.MethodGet, target, ""); rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s returned HTTP %d", target, rec.Code)
+		}
+	}
+	if rec := profileRequest(mux, http.MethodGet, heap, ""); rec.Code != http.StatusOK {
+		t.Fatalf("heap snapshot returned HTTP %d", rec.Code)
+	}
+	for _, name := range []string{"heap", "allocs"} {
+		if rec := profileRequest(mux, http.MethodGet, paths.CapturePath(name)+"?seconds=90", ""); rec.Code != http.StatusNoContent {
+			t.Fatalf("%s interval returned HTTP %d", name, rec.Code)
+		}
+	}
+	if got := strings.Join(calls, ","); got != "heap:90,allocs:90" {
+		t.Fatalf("interval handler got %q", got)
+	}
+}

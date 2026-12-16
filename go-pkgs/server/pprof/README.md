@@ -21,10 +21,17 @@ The default control route is `GET /api/pprof` or `PUT /api/pprof` with
 and `Paths.ProfilePrefix` to customize them. Disabled capture requests return
 404. Changes apply to new captures, and canceling a timed request stops it.
 
-Named profiles accept `debug=N`, and heap supports `gc=1`. Only CPU and trace
-accept `seconds`. CPU defaults to 30 seconds and trace defaults to 1 second.
-Go's CPU and execution trace captures operate at process scope.
+Named profiles accept `debug=N`, and heap supports `gc=1`. CPU defaults to
+30 seconds and trace defaults to 1 second. Go's CPU and execution trace captures
+operate at process scope. A host can supply `ServerConfig.MemoryDeltaHandler`
+with the standard `net/http/pprof.Handler` factory to enable `seconds` for heap
+and allocs. The shared package mounts the supplied handler behind its existing
+switch. The host owns the choice to import the standard HTTP profiling package,
+which registers on the default mux as a side effect.
 
 CLI entry points parse their flags and supply the resolved base URL, any
 credentials, and a `Request` to `Client.Run`. The client publishes captures
 at the destination only after the complete download succeeds.
+
+CLI entry points can use `WriteSkill` for their offline `server pprof --skill`
+flag. The embedded [profiling guide](SKILL.md) covers CPU and memory spikes.

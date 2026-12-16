@@ -74,7 +74,11 @@ func Actions() []string {
 }
 
 // Timed reports whether an action accepts a capture duration.
-func Timed(action string) bool { return action == "cpu" || action == "trace" }
+func Timed(action string) bool {
+	return action == "cpu" || action == "trace" || isMemoryProfile(action)
+}
+
+func isMemoryProfile(action string) bool { return action == "heap" || action == "allocs" }
 
 // WritesFile reports whether a supported action produces a profile file.
 func WritesFile(action string) bool {

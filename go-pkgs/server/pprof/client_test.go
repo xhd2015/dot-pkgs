@@ -92,3 +92,31 @@ func TestPprofClientRejectsRedirects(t *testing.T) {
 		t.Fatalf("redirect: %v", err)
 	}
 }
+
+func TestPprofClientSendsMemoryDurationOnlyWhenRequested(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/pprof" {
+			fmt.Fprint(w, `{"enabled":true}`)
+			return
+		}
+		fmt.Fprint(w, r.URL.Path, "|", r.URL.RawQuery)
+	}))
+	defer server.Close()
+	c := Client{BaseURL: server.URL}
+	for _, tc := range []struct {
+		action, seconds, query string
+	}{
+		{"heap", "", ""},
+		{"heap", "90", "seconds=90"},
+		{"allocs", "90", "seconds=90"},
+	} {
+		out := filepath.Join(t.TempDir(), "capture")
+		if err := c.Run(t.Context(), Request{Action: tc.action, Seconds: tc.seconds, Out: out}, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(out)
+		if want := "/debug/pprof/" + tc.action + "|" + tc.query; err != nil || string(data) != want {
+			t.Fatalf("capture = %q, want %q, error %v", data, want, err)
+		}
+	}
+}

@@ -48,6 +48,9 @@ func (r Request) seconds() (int, error) {
 		return 0, fmt.Errorf("--out is unavailable for %s", r.Action)
 	}
 	if Timed(r.Action) {
+		if isMemoryProfile(r.Action) && r.Seconds == "" {
+			return 0, nil
+		}
 		return durationSeconds(r.Action, r.Seconds)
 	}
 	if r.Seconds != "" {

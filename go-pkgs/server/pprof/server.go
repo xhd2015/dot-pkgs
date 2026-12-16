@@ -29,6 +29,10 @@ type ServerConfig struct {
 	Paths       Paths
 	Switch      Switch
 	CommandLine []string
+
+	// MemoryDeltaHandler supplies the standard net/http/pprof handler for heap
+	// and allocs interval requests. A nil factory leaves intervals unavailable.
+	MemoryDeltaHandler func(name string) http.Handler
 }
 
 // Status is the JSON representation of the runtime diagnostics switch.
@@ -103,7 +107,13 @@ func Register(mux *http.ServeMux, cfg ServerConfig) error {
 	})
 	capture(p.CapturePath("symbol"), true, symbols)
 	for _, name := range profiles() {
-		capture(p.CapturePath(name), false, func(w http.ResponseWriter, r *http.Request) { writeProfile(w, r, name) })
+		var delta http.Handler
+		if cfg.MemoryDeltaHandler != nil && isMemoryProfile(name) {
+			delta = cfg.MemoryDeltaHandler(name)
+		}
+		capture(p.CapturePath(name), false, func(w http.ResponseWriter, r *http.Request) {
+			writeProfile(w, r, name, delta)
+		})
 	}
 	return nil
 }
@@ -183,10 +193,22 @@ func timedCapture(action string, start func(io.Writer) error, stop func()) http.
 	}
 }
 
-func writeProfile(w http.ResponseWriter, r *http.Request, name string) {
+func writeProfile(w http.ResponseWriter, r *http.Request, name string, delta http.Handler) {
 	query := r.URL.Query()
 	if query.Has("seconds") {
-		writeError(w, http.StatusBadRequest, "seconds is supported only for CPU and trace captures")
+		if delta == nil {
+			writeError(w, http.StatusBadRequest, "interval capture is unavailable for "+name)
+			return
+		}
+		if query.Get("seconds") == "" {
+			writeError(w, http.StatusBadRequest, "seconds must be an integer between 1 and 3600")
+			return
+		}
+		if _, err := durationSeconds(name, query.Get("seconds")); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		delta.ServeHTTP(w, r)
 		return
 	}
 	debug, err := strconv.Atoi(query.Get("debug"))
