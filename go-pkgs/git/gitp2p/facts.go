@@ -41,6 +41,9 @@ type Facts struct {
 	LastSyncTree string `json:"last_sync_tree,omitempty"`
 	// Dirty counts the paths a sync would look at.
 	Dirty int `json:"dirty"`
+	// SkippedExecutables are the executable binaries left out of the snapshot:
+	// each machine builds its own, so their bytes never travel.
+	SkippedExecutables []string `json:"skipped_executables,omitempty"`
 	// Changes lists those paths.
 	Changes []Change `json:"changes,omitempty"`
 	// Ignored is this checkout's own ignore set.
@@ -64,7 +67,10 @@ func LocalFacts(dir string, excluded []string, includeIgnored bool) (Facts, erro
 	if err != nil {
 		return Facts{}, err
 	}
-	f := Facts{Path: dir, State: StatePathRepo, Head: snap.Head, Tree: snap.Tree, Dirty: snap.Dirty, Changes: snap.Paths}
+	f := Facts{
+		Path: dir, State: StatePathRepo, Head: snap.Head, Tree: snap.Tree,
+		Dirty: snap.Dirty, Changes: snap.Paths, SkippedExecutables: snap.SkippedExecutables,
+	}
 	if out, err := gitOutput(dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 		f.Branch = strings.TrimSpace(out)
 	}

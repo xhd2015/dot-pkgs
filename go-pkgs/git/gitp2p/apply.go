@@ -359,6 +359,11 @@ func forceRemovals(dir string, ignored []string) ([]string, error) {
 		if inAnyDir(p, nested) {
 			continue
 		}
+		// Executables never travel (see dropExecutables), so a binary this machine
+		// does not have is not one the remote should lose.
+		if isExecutable(dir, p) {
+			continue
+		}
 		keep = append(keep, p)
 	}
 	return keep, nil

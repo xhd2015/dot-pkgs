@@ -33,6 +33,9 @@ type Snapshot struct {
 	// the checkout's own index was copied (stat cache reused, only changed files
 	// hashed), "read-tree" when it started empty and staged everything.
 	IndexFrom string `json:"index_from,omitempty"`
+	// SkippedExecutables are the executables the snapshot left out: each machine
+	// builds its own, so their bytes never travel (see dropExecutables).
+	SkippedExecutables []string `json:"skipped_executables,omitempty"`
 }
 
 // DefaultExcludes are build outputs that are not worth moving between machines.
@@ -106,11 +109,12 @@ func TakeSnapshot(dir string, o SnapshotOptions) (Snapshot, error) {
 	// out of the snapshot in every ignore mode, on both sides, whether or not the
 	// repository gitignores them.
 	entries := append(normalizeExcludes(o.excludes()), nestedCheckouts(dir)...)
-	tree, err := filteredTree(dir, env, "HEAD", entries, true, o.IncludeIgnored, skipReadTree)
+	tree, skipped, err := filteredTree(dir, env, "HEAD", entries, true, o.IncludeIgnored, skipReadTree)
 	if err != nil {
 		return s, err
 	}
 	s.Tree = tree
+	s.SkippedExecutables = skipped
 
 	paths, bytesTotal, err := snapshotChanges(dir, s.Head, s.Tree, o.MaxPaths)
 	if err != nil {
@@ -150,17 +154,17 @@ func untrackedPaths(dir string) ([]string, error) {
 // The exclusion is applied to index entries rather than to `ls-files --others`:
 // nested repositories show up as gitlinks only once staged, and committed
 // content (even inside an excluded directory) must never be dropped.
-func filteredTree(dir string, env map[string]string, rev string, entries []string, withWorktree, includeIgnored, seeded bool) (string, error) {
+func filteredTree(dir string, env map[string]string, rev string, entries []string, withWorktree, includeIgnored, seeded bool) (string, []string, error) {
 	if !seeded {
 		if _, err := gitOutputEnv(dir, env, "read-tree", rev); err != nil {
-			return "", fmt.Errorf("gitp2p: read-tree %s: %w", rev, err)
+			return "", nil, fmt.Errorf("gitp2p: read-tree %s: %w", rev, err)
 		}
 	}
 	if withWorktree {
 		// Stage what git would stage by itself: tracked changes and untracked
 		// files that are not ignored.
 		if _, err := gitOutputEnv(dir, env, "add", "-A"); err != nil {
-			return "", fmt.Errorf("gitp2p: stage worktree: %w", err)
+			return "", nil, fmt.Errorf("gitp2p: stage worktree: %w", err)
 		}
 		if includeIgnored {
 			// A forced sync replaces this checkout's ignore rules with the other
@@ -169,27 +173,40 @@ func filteredTree(dir string, env map[string]string, rev string, entries []strin
 			// ignored file (node_modules and friends) and drop it again a moment
 			// later, which reads as a hang on a large tree.
 			if err := stageIgnoredNotExcluded(dir, env, entries); err != nil {
-				return "", err
+				return "", nil, err
 			}
 		}
 	}
 	drop, err := stagedDrop(dir, env, rev, normalizeExcludes(entries))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if len(drop) > 0 {
 		// --force-remove takes NUL-separated paths on stdin, which keeps spaces
 		// and newlines in file names intact.
 		input := strings.Join(drop, "\x00") + "\x00"
 		if _, err := gitInputEnv(dir, env, input, "update-index", "-z", "--force-remove", "--stdin"); err != nil {
-			return "", fmt.Errorf("gitp2p: drop excluded paths: %w", err)
+			return "", nil, fmt.Errorf("gitp2p: drop excluded paths: %w", err)
 		}
 	}
 	tree, err := gitOutputEnv(dir, env, "write-tree")
 	if err != nil {
-		return "", fmt.Errorf("gitp2p: write-tree: %w", err)
+		return "", nil, fmt.Errorf("gitp2p: write-tree: %w", err)
 	}
-	return strings.TrimSpace(tree), nil
+	tree = strings.TrimSpace(tree)
+	// An executable is built on each machine; its bytes never travel, force or
+	// not. Take it out of the staged tree and write the tree again.
+	skipped, err := dropExecutables(dir, env, rev, tree)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(skipped) > 0 {
+		if tree, err = gitOutputEnv(dir, env, "write-tree"); err != nil {
+			return "", nil, fmt.Errorf("gitp2p: write-tree: %w", err)
+		}
+		tree = strings.TrimSpace(tree)
+	}
+	return tree, skipped, nil
 }
 
 // seedIndexFromCheckout copies the checkout's own index over the temporary one,
@@ -259,9 +276,15 @@ func stageIgnoredNotExcluded(dir string, env map[string]string, entries []string
 	norm := normalizeExcludes(entries)
 	var add []string
 	for _, p := range ignored {
-		if !matchesE(p, norm) {
-			add = append(add, p)
+		if matchesE(p, norm) {
+			continue
 		}
+		// An executable ignored here would be dropped from the tree anyway; not
+		// staging it avoids hashing a hundred-megabyte build first.
+		if isExecutable(dir, p) {
+			continue
+		}
+		add = append(add, p)
 	}
 	const chunk = 200
 	for i := 0; i < len(add); i += chunk {
