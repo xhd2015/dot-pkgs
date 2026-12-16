@@ -88,6 +88,10 @@ type InitReport struct {
 type Conflict struct {
 	Path   string `json:"path"`
 	Reason string `json:"reason"` // both-edited | remote-only-change
+	// Kind says what the remote path is, which is what decides how to resolve it:
+	// an untracked file on the remote can simply be deleted, a modified tracked
+	// file is someone's edit, and a both-edited path needs a decision either way.
+	Kind   string `json:"kind,omitempty"` // untracked | modified | deleted | both-edited
 	Local  string `json:"local_blob,omitempty"`
 	Remote string `json:"remote_blob,omitempty"`
 }
@@ -97,6 +101,9 @@ type Conflict struct {
 type ConflictError struct {
 	Reason string
 	Detail []string
+	// Kind names the state that blocked the sync, so a caller can say what the
+	// way forward is: a missing path wants creating, remote edits want replacing.
+	Kind string
 }
 
 func (e *ConflictError) Error() string {
@@ -288,13 +295,17 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 						"something else already lives there (a parent directory of another worktree, for instance)",
 						"pick another target with --remote <path>",
 					},
+					Kind: "remote-not-checkout",
 				}
 			}
 		}
 		if !o.Force {
+			// A missing path is the first sync, not a conflict: the caller words
+			// this differently from a path that already holds someone's edits.
 			return res, &ConflictError{
 				Reason: fmt.Sprintf("remote path is %s: %s", state, remote.Path),
-				Detail: []string{"--force-match-local creates it as a worktree of a cached repository, then copies your changes"},
+				Detail: []string{"the first sync creates it as a worktree of the cached repository"},
+				Kind:   "remote-missing",
 			}
 		}
 		if o.Initializer == nil {
@@ -418,6 +429,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 			return res, &ConflictError{
 				Reason: fmt.Sprintf("remote has %d uncommitted path(s) this machine never pushed", remote.Dirty),
 				Detail: conflictDetail(conflicts),
+				Kind:   "remote-edits",
 			}
 		}
 	}
@@ -581,16 +593,33 @@ func classifyPaths(local Snapshot, remote Facts) []Conflict {
 		}
 		if localChanged {
 			conflicts = append(conflicts, Conflict{
-				Path: rc.Path, Reason: "both-edited", Local: lc.Blob, Remote: rc.Blob,
+				Path: rc.Path, Reason: "both-edited", Kind: "both-edited",
+				Local: lc.Blob, Remote: rc.Blob,
 			})
 			continue
 		}
 		conflicts = append(conflicts, Conflict{
-			Path: rc.Path, Reason: "remote-only-change", Remote: rc.Blob,
+			Path: rc.Path, Reason: "remote-only-change", Kind: changeKind(rc.Status), Remote: rc.Blob,
 		})
 	}
 	sort.Slice(conflicts, func(i, j int) bool { return conflicts[i].Path < conflicts[j].Path })
 	return conflicts
+}
+
+// changeKind names a remote change the way a reader can act on: an added path is
+// an untracked file nobody committed, a modified one is somebody's edit.
+func changeKind(status string) string {
+	switch status {
+	case "A":
+		return "untracked"
+	case "M":
+		return "modified"
+	case "D":
+		return "deleted"
+	case "T":
+		return "type-changed"
+	}
+	return ""
 }
 
 // conflictDetail renders up to 10 conflicting paths for an error message.
@@ -604,7 +633,11 @@ func conflictDetail(conflicts []Conflict) []string {
 			paths = append(paths, fmt.Sprintf("+%d more", len(conflicts)-10))
 			break
 		}
-		paths = append(paths, fmt.Sprintf("%s (%s)", c.Path, c.Reason))
+		kind := c.Kind
+		if kind == "" {
+			kind = c.Reason
+		}
+		paths = append(paths, fmt.Sprintf("%s (%s)", c.Path, kind))
 	}
 	return []string{
 		"paths: " + strings.Join(paths, ", "),

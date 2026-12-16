@@ -185,6 +185,7 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		return res, &ConflictError{
 			Reason: fmt.Sprintf("remote has %d uncommitted path(s) this machine never pushed", current.Dirty),
 			Detail: []string{"refusing to overwrite them; --force-match-local replaces them after a backup"},
+			Kind:   "remote-edits",
 		}
 	}
 
@@ -252,6 +253,7 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 			if _, err := gitIn(o, "merge-base", "--is-ancestor", res.HeadBefore, o.Target); err != nil {
 				return res, &ConflictError{
 					Reason: fmt.Sprintf("remote HEAD %s is not an ancestor of %s", short(res.HeadBefore), short(o.Target)),
+					Kind:   "no-common-history",
 				}
 			}
 		}

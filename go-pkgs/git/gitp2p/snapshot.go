@@ -206,6 +206,11 @@ func filteredTree(dir string, env map[string]string, rev string, entries []strin
 		}
 		tree = strings.TrimSpace(tree)
 	}
+	// Symlinks travel as symlinks, with a relative target: an absolute one names
+	// a path that does not exist on the other machine.
+	if tree, err = relativizeSymlinks(dir, env, tree); err != nil {
+		return "", nil, err
+	}
 	return tree, skipped, nil
 }
 

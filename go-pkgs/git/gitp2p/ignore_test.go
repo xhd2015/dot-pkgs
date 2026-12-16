@@ -355,7 +355,9 @@ func TestConflictNamesPaths(t *testing.T) {
 			t.Fatalf("conflict detail %q is missing %s", detail, want)
 		}
 	}
-	if !strings.Contains(detail, "both-edited") || !strings.Contains(detail, "remote-only-change") {
+	// A blocked path is classified the way a reader can act on it: an edit made
+	// on both sides, and an untracked file only the pod had.
+	if !strings.Contains(detail, "both-edited") || !strings.Contains(detail, "untracked") {
 		t.Fatalf("detail does not classify the paths: %q", detail)
 	}
 	if up.calls != 0 {

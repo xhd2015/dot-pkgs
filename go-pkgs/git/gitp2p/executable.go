@@ -2,6 +2,7 @@ package gitp2p
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -11,8 +12,16 @@ import (
 // isExecutable reports whether dir/rel is an executable binary (ELF, Mach-O or
 // PE). Images, archives and databases are not: they are content someone means to
 // keep, while an executable is something each machine builds for itself.
+//
+// A symlink is never one: the detector opens the file, and following the link
+// would drop a link that merely points at a binary. The link is a cheap entry to
+// mirror, not a build output.
 func isExecutable(dir, rel string) bool {
-	ok, _, err := detect.IsExecutableBinary(filepath.Join(dir, filepath.FromSlash(rel)))
+	path := filepath.Join(dir, filepath.FromSlash(rel))
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	ok, _, err := detect.IsExecutableBinary(path)
 	return err == nil && ok
 }
 
