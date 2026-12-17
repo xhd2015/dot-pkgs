@@ -408,6 +408,9 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		if o.Fetcher == nil {
 			return res, fmt.Errorf("gitp2p sync: Fetcher is required when the two HEADs differ")
 		}
+		// Tell the caller the history is about to travel: a big repository takes
+		// minutes over the wire, and silence reads as a hang.
+		o.stage("fetching", res)
 		if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
 			return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
 		}
@@ -512,6 +515,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 			return res, fmt.Errorf("seed snapshot commit: %w", err)
 		}
 		if !hasCommit(scratch, remote.Head) && o.Fetcher != nil {
+			o.stage("fetching", res)
 			if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
 				return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
 			}

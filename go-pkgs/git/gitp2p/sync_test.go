@@ -530,3 +530,57 @@ func TestSyncRemovesFileItCreatedEarlier(t *testing.T) {
 		t.Fatalf("trees still differ: %s vs %s", got, want)
 	}
 }
+
+// TestSyncEmitsFetchingStage: when the remote has commits this machine lacks, the
+// caller is told the history is about to travel before it starts — a big
+// repository takes minutes over the wire, and silence reads as a hang.
+func TestSyncEmitsFetchingStage(t *testing.T) {
+	local, remote := pair(t)
+	// A commit only the remote has: the objects have to be fetched.
+	writeFile(t, remote, "remote-only.txt", "r\n")
+	gitT(t, remote, "add", "-A")
+	gitT(t, remote, "commit", "-q", "-m", "remote work")
+
+	up := &dirUploader{dir: remote}
+	opts := syncOpts(local, remote, up)
+	opts.Force = true
+	var stages []string
+	opts.OnStage = func(name string, _ SyncResult) { stages = append(stages, name) }
+	if _, err := Sync(context.Background(), opts); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	fetching, classified := -1, -1
+	for i, name := range stages {
+		switch name {
+		case "fetching":
+			if fetching < 0 {
+				fetching = i
+			}
+		case "classified":
+			if classified < 0 {
+				classified = i
+			}
+		}
+	}
+	if fetching < 0 {
+		t.Fatalf("no fetching stage in %v", stages)
+	}
+	if classified >= 0 && fetching > classified {
+		t.Fatalf("fetching came after classified: %v", stages)
+	}
+
+	// Nothing to fetch: two identical checkouts say so and never announce a fetch.
+	local2, remote2 := pair(t)
+	up2 := &dirUploader{dir: remote2}
+	opts2 := syncOpts(local2, remote2, up2)
+	opts2.OnStage = func(name string, _ SyncResult) { stages = append(stages, name) }
+	stages = nil
+	if _, err := Sync(context.Background(), opts2); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	for _, name := range stages {
+		if name == "fetching" {
+			t.Fatalf("a no-op sync announced a fetch: %v", stages)
+		}
+	}
+}
