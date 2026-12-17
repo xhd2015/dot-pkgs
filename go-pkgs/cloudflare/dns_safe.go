@@ -110,11 +110,41 @@ func (c *OriginCertDNSClient) Records(ctx context.Context, hostname string) ([]D
 // reusable only when they already point to this dedicated tunnel. A concurrent
 // creator is checked after a failed create instead of being overwritten.
 func (c *OriginCertDNSClient) EnsureTunnelCNAME(ctx context.Context, hostname, tunnelID string) error {
+	return c.EnsureTunnelCNAMEOwned(ctx, hostname, tunnelID, nil)
+}
+
+// EnsureTunnelCNAMEOwned is EnsureTunnelCNAME with the one exception a machine
+// with several installs needs: a record that points at a tunnel this caller's
+// process may replace is re-pointed instead of refused.
+//
+// A hostname is a machine-wide resource, but a tunnel is per process. When the
+// process that published an address exits, its tunnel goes with it and the DNS
+// record it left behind points at nothing — and refusing to touch it would make
+// that address permanently unusable from every other install on the machine.
+//
+// mayTakeOver answers whether this caller owns the hostname at the moment of the
+// write. The caller serializes that decision machine-wide (a claim lock), so a
+// record is only replaced when no other live process is serving it. A record
+// pointing anywhere else is still refused: this never overwrites a service eluc
+// does not own.
+func (c *OriginCertDNSClient) EnsureTunnelCNAMEOwned(ctx context.Context, hostname, tunnelID string, mayTakeOver func(current DNSRecord) bool) error {
 	target := tunnelID + ".cfargotunnel.com"
 	check := func(records []DNSRecord) error {
 		for _, r := range records {
-			if !strings.EqualFold(r.Name, hostname) || r.Type != "CNAME" || !strings.EqualFold(strings.TrimSuffix(r.Content, "."), target) || !r.Proxied {
+			if !strings.EqualFold(r.Name, hostname) || r.Type != "CNAME" || !r.Proxied {
 				return fmt.Errorf("hostname %s already belongs to another service; no DNS record was overwritten", hostname)
+			}
+			if strings.EqualFold(strings.TrimSuffix(r.Content, "."), target) {
+				continue
+			}
+			if mayTakeOver == nil || !mayTakeOver(r) {
+				return fmt.Errorf("hostname %s already belongs to another service; no DNS record was overwritten", hostname)
+			}
+			// Same hostname, a tunnel this caller may replace: update in place.
+			// The record ID keeps the change to one write, so no window exists in
+			// which the name resolves to nothing.
+			if err := c.call(ctx, http.MethodPut, "/zones/{zone}/dns_records/"+url.PathEscape(r.ID), DNSRecord{Type: "CNAME", Name: hostname, Content: target, Proxied: true}, nil); err != nil {
+				return fmt.Errorf("re-point %s at %s: %w", hostname, target, err)
 			}
 		}
 		return nil
@@ -135,4 +165,16 @@ func (c *OriginCertDNSClient) EnsureTunnelCNAME(ctx context.Context, hostname, t
 		return err
 	}
 	return nil
+}
+
+// DNSLister reads the records of one hostname. Detach uses it to avoid deleting
+// an address another install has since taken over.
+type DNSLister interface {
+	Records(context.Context, string) ([]DNSRecord, error)
+}
+
+// CNAMEPointsAt reports whether a record's content is the given tunnel's target.
+// eluc uses it to decide whether a DNS deletion is still its own.
+func CNAMEPointsAt(record DNSRecord, tunnelID string) bool {
+	return strings.EqualFold(strings.TrimSuffix(record.Content, "."), tunnelID+".cfargotunnel.com")
 }

@@ -1,6 +1,7 @@
 package cloudflare
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,10 @@ type DetachOptions struct {
 	Log        io.Writer
 	Runner     CommandRunner
 	DNSDeleter DNSDeleter // optional; best-effort
+	// DNS optionally reads records so an address re-pointed at another tunnel is
+	// not deleted by the process that used to own it. Nil keeps the old
+	// unconditional cleanup.
+	DNS DNSLister
 	// Teardown, when the detached host was the last one, also deletes the CF
 	// tunnel, credential JSON, and managed-tunnels directory. DNS delete still
 	// runs whenever DNSDeleter is set (including sibling partial detach).
@@ -125,9 +130,18 @@ func Detach(opts DetachOptions) error {
 	}
 
 	// Best-effort DNS cleanup; never fail Detach for DNS-only errors.
+	//
+	// The record is only this tunnel's to delete. An address can be re-pointed at
+	// another install's tunnel while this one is still running — that is how a
+	// hostname survives the process that first published it — and deleting on
+	// shutdown would then take down a route this process no longer owns.
 	if opts.DNSDeleter != nil {
-		if err := DeleteDNS(opts.DNSDeleter, domain); err != nil {
-			fmt.Fprintf(logw, "warning: DeleteDNS(%s): %v\n", domain, err)
+		if owned, known := dnsStillOurs(opts.DNS, domain, st.TunnelID); !known || owned {
+			if err := DeleteDNS(opts.DNSDeleter, domain); err != nil {
+				fmt.Fprintf(logw, "warning: DeleteDNS(%s): %v\n", domain, err)
+			}
+		} else {
+			fmt.Fprintf(logw, "cloudflare detach: %s now points at another tunnel; leaving its DNS record\n", domain)
 		}
 	}
 
@@ -188,4 +202,25 @@ func restartManagedConnector(st *TunnelState, runner CommandRunner, configPath, 
 
 	_, err := startRegisteredConnector(st, configPath, name, managedDir)
 	return err
+}
+
+// dnsStillOurs reports whether the hostname still points at this tunnel, and
+// whether that could be determined at all. A reader that cannot answer (no
+// lister, an API error, no tunnel id) leaves the decision as it was: detach is a
+// best-effort cleanup path and must not start failing on a DNS read.
+func dnsStillOurs(lister DNSLister, hostname, tunnelID string) (bool, bool) {
+	if lister == nil || tunnelID == "" {
+		return false, false
+	}
+	records, err := lister.Records(context.Background(), hostname)
+	if err != nil || len(records) == 0 {
+		return false, false
+	}
+	for _, r := range records {
+		if !strings.EqualFold(r.Name, hostname) {
+			continue
+		}
+		return CNAMEPointsAt(r, tunnelID), true
+	}
+	return false, false
 }

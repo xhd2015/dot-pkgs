@@ -25,7 +25,14 @@ type ManagedPublisher struct {
 	// "verifying Cloudflare domain example.com". Publish calls it while
 	// holding its lock: the callback must not re-enter the publisher, and a
 	// slow body delays provisioning.
-	Step           func(format string, args ...any)
+	Step func(format string, args ...any)
+	// MayTakeOver answers whether this publish may replace the record that
+	// already owns host, given what it currently points at. The caller owns both
+	// halves of that decision — which targets are its own kind of tunnel, and
+	// whether it holds the hostname right now — because only it knows what its
+	// tunnels are called and how it serializes ownership. A nil here keeps the
+	// original rule: never touch a record someone else wrote.
+	MayTakeOver    func(host, currentTarget string) bool
 	mu             sync.Mutex
 	hosts          map[string]map[string]bool
 	ensureTunnelFn func(context.Context) (string, error)
@@ -43,6 +50,12 @@ func (p *ManagedPublisher) step(format string, args ...any) {
 type DNSController interface {
 	VerifyDomain(context.Context, string) error
 	EnsureTunnelCNAME(context.Context, string, string) error
+}
+
+// takeoverDNS is a controller that can re-point a record it is allowed to
+// replace. ManagedPublisher uses it only when its caller supplied a claim check.
+type takeoverDNS interface {
+	EnsureTunnelCNAMEOwned(context.Context, string, string, func(cloudflare.DNSRecord) bool) error
 }
 
 type contextRunner struct{ ctx context.Context }
@@ -119,7 +132,7 @@ func (p *ManagedPublisher) Publish(ctx context.Context, host, origin string) err
 		return err
 	}
 	p.step("publishing DNS %s…", host)
-	if err := p.dns().EnsureTunnelCNAME(ctx, host, tunnelID); err != nil {
+	if err := p.ensureCNAME(ctx, host, tunnelID); err != nil {
 		return err
 	}
 	if p.hosts == nil {
@@ -135,6 +148,24 @@ func (p *ManagedPublisher) Publish(ctx context.Context, host, origin string) err
 	}
 	p.hosts[wildcard][host] = true
 	return nil
+}
+
+// ensureCNAME writes the hostname's record, re-pointing a record this process is
+// allowed to take over. Without a takeover check it is the original
+// create-or-verify write, which never replaces another service's record.
+func (p *ManagedPublisher) ensureCNAME(ctx context.Context, host, tunnelID string) error {
+	dns := p.dns()
+	if p.MayTakeOver == nil {
+		return dns.EnsureTunnelCNAME(ctx, host, tunnelID)
+	}
+	owner, ok := dns.(takeoverDNS)
+	if !ok {
+		return dns.EnsureTunnelCNAME(ctx, host, tunnelID)
+	}
+	allowed := func(current cloudflare.DNSRecord) bool {
+		return p.MayTakeOver(host, current.Content)
+	}
+	return owner.EnsureTunnelCNAMEOwned(ctx, host, tunnelID, allowed)
 }
 
 // Reconcile reattaches shared ingress after an externally verified failure.

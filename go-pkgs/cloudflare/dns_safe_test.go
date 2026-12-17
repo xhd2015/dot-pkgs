@@ -80,3 +80,62 @@ func TestSafeDNSVerifiesZoneAccess(t *testing.T) {
 		t.Fatal("accepted unowned domain")
 	}
 }
+
+// A record another install wrote is re-pointed only when the caller says it owns
+// the hostname; the decision is the caller's, and a refusal still writes nothing.
+func TestSafeDNSTakesOverOnlyWhatTheCallerClaims(t *testing.T) {
+	var puts atomic.Int32
+	client := safeDNSClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "GET":
+			fmt.Fprint(w, `{"success":true,"result":[{"id":"rec-1","type":"CNAME","name":"p.example.com","content":"eluc-ports-aaaaaaaaaaaa.cfargotunnel.com","proxied":true}]}`)
+		case "PUT":
+			puts.Add(1)
+			fmt.Fprint(w, `{"success":true,"result":{}}`)
+		default:
+			t.Errorf("unexpected %s", r.Method)
+		}
+	})
+	if err := client.EnsureTunnelCNAMEOwned(context.Background(), "p.example.com", "mine", func(DNSRecord) bool { return false }); err == nil {
+		t.Fatal("a refused takeover must not succeed")
+	}
+	if puts.Load() != 0 {
+		t.Fatal("wrote despite refusing the takeover")
+	}
+	if err := client.EnsureTunnelCNAMEOwned(context.Background(), "p.example.com", "mine", func(current DNSRecord) bool {
+		return current.Content == "eluc-ports-aaaaaaaaaaaa.cfargotunnel.com"
+	}); err != nil {
+		t.Fatalf("an allowed takeover must re-point the record: %v", err)
+	}
+	if puts.Load() != 1 {
+		t.Fatalf("PUTs = %d, want 1", puts.Load())
+	}
+}
+
+// EnsureTunnelCNAME keeps the strict rule: it never replaces anything, so a
+// caller that did not opt into takeover cannot repoint a record by accident.
+func TestSafeDNSStrictWriteNeverRepoints(t *testing.T) {
+	var writes atomic.Int32
+	client := safeDNSClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			writes.Add(1)
+		}
+		fmt.Fprint(w, `{"success":true,"result":[{"id":"rec-1","type":"CNAME","name":"p.example.com","content":"eluc-ports-aaaaaaaaaaaa.cfargotunnel.com","proxied":true}]}`)
+	})
+	if err := client.EnsureTunnelCNAME(context.Background(), "p.example.com", "mine"); err == nil {
+		t.Fatal("the strict write must refuse an eluc record too")
+	}
+	if writes.Load() != 0 {
+		t.Fatal("the strict write touched DNS")
+	}
+}
+
+func TestCNAMEPointsAtComparesTargets(t *testing.T) {
+	rec := DNSRecord{Content: "abc123.cfargotunnel.com."}
+	if !CNAMEPointsAt(rec, "abc123") {
+		t.Fatal("a trailing dot is not a different tunnel")
+	}
+	if CNAMEPointsAt(rec, "other") {
+		t.Fatal("a different tunnel id must not match")
+	}
+}

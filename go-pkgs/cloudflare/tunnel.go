@@ -1,6 +1,7 @@
 package cloudflare
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,25 +15,42 @@ func ListTunnels(runner CommandRunner) ([]TunnelInfo, error) {
 	if err != nil {
 		return nil, fmtCmdErr("tunnel list", out, err)
 	}
-	// cloudflared may print warnings before JSON; try raw then last JSON array.
-	data := out
-	if idx := indexJSONArray(out); idx > 0 {
-		data = out[idx:]
-	}
-	var tunnels []TunnelInfo
-	if err := json.Unmarshal(data, &tunnels); err != nil {
-		return nil, fmt.Errorf("tunnel list: parse json: %w", err)
+	// The combined output carries two kinds of noise around the JSON: cloudflared's
+	// own warnings ("your version is outdated") and, when it is not a tty, any
+	// structured log line. Starting at the first '[' is not enough then — the
+	// warning can appear before it, after it, or between two arrays — so the
+	// array is located by scanning for a complete value instead of a prefix.
+	tunnels, ok := decodeTunnelList(out)
+	if !ok {
+		return nil, fmt.Errorf("tunnel list: parse json: no tunnel array in output %q", truncateForError(out))
 	}
 	return tunnels, nil
 }
 
-func indexJSONArray(b []byte) int {
-	for i, c := range b {
-		if c == '[' {
-			return i
+// decodeTunnelList finds the JSON array in cloudflared's combined output, which
+// can carry its warnings both before and after the array. So each '[' is tried
+// with a streaming decoder: one complete array value is enough, and whatever
+// warning follows it is not an error.
+func decodeTunnelList(out []byte) ([]TunnelInfo, bool) {
+	for i, c := range out {
+		if c != '[' {
+			continue
+		}
+		decoder := json.NewDecoder(bytes.NewReader(out[i:]))
+		var tunnels []TunnelInfo
+		if err := decoder.Decode(&tunnels); err == nil {
+			return tunnels, true
 		}
 	}
-	return -1
+	return nil, false
+}
+
+func truncateForError(b []byte) string {
+	const max = 200
+	if len(b) <= max {
+		return string(b)
+	}
+	return string(b[:max]) + "…"
 }
 
 // FindOrCreateTunnel lists tunnels and returns preferredName if present; otherwise creates it.
