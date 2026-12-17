@@ -189,18 +189,19 @@ func createNestedWorktree(cacheDir, target, commit, branch string) (InitResult, 
 		return res, err
 	}
 
-	if err := addWorktreeAt(cacheDir, tmpNew, commit, branch, &res); err != nil {
+	if err := checkoutAt(cacheDir, tmpNew, commit, branch, &res); err != nil {
 		return res, err
 	}
 	if err := os.Rename(target, oldDir); err != nil {
-		_ = removeWorktree(cacheDir, tmpNew)
+		_ = os.RemoveAll(tmpNew)
 		return res, fmt.Errorf("gitp2p: move %s aside: %w", target, err)
 	}
-	if out, moveErr := gitOutput(cacheDir, "worktree", "move", tmpNew, target); moveErr != nil {
-		// Put the directory back before reporting, so nothing is left in halves.
+	// The checkout carries its own .git directory, so putting it in place is a
+	// plain rename — no worktree registry to move.
+	if err := os.Rename(tmpNew, target); err != nil {
 		_ = os.Rename(oldDir, target)
-		_ = removeWorktree(cacheDir, tmpNew)
-		return res, fmt.Errorf("gitp2p: move worktree into %s: %v: %s", target, moveErr, strings.TrimSpace(out))
+		_ = os.RemoveAll(tmpNew)
+		return res, fmt.Errorf("gitp2p: move checkout into %s: %w", target, err)
 	}
 	children := nestedCheckouts(oldDir)
 	for _, rel := range children {
@@ -220,44 +221,9 @@ func createNestedWorktree(cacheDir, target, commit, branch string) (InitResult, 
 	return res, nil
 }
 
-// addWorktreeAt checks a worktree out at path, falling back to a detached one
-// when the branch is already checked out elsewhere in the cache.
-func addWorktreeAt(cacheDir, path, commit, branch string, res *InitResult) error {
-	args := []string{"-C", cacheDir, "worktree", "add", "--quiet"}
-	if branch != "" {
-		args = append(args, "-B", branch, path, commit)
-	} else {
-		args = append(args, "--detach", path, commit)
-	}
-	if out, err := gitOutput(cacheDir, args[1:]...); err == nil {
-		_ = out
-		refreshWorktreeIndex(path)
-		return nil
-	}
-	if out2, err2 := gitOutput(cacheDir, "worktree", "add", "--quiet", "--detach", path, commit); err2 != nil {
-		return fmt.Errorf("gitp2p: worktree add %s: %v / %s", path, err2, strings.TrimSpace(out2))
-	}
-	res.Detached = true
-	res.Branch = ""
-	res.Warning = fmt.Sprintf("branch %q is already checked out elsewhere in %s; created a detached worktree", branch, cacheDir)
-	refreshWorktreeIndex(path)
-	return nil
-}
-
 // refreshWorktreeIndex settles a freshly checked-out worktree's index, so the
 // snapshot the caller asks for next is a stat-only pass instead of re-hashing
 // every file. Best effort: an index git will not refresh is only slower.
-func refreshWorktreeIndex(path string) {
-	_, _ = gitOutput(path, "update-index", "--refresh")
-}
-
-// removeWorktree drops a worktree the operation no longer needs.
-func removeWorktree(cacheDir, path string) error {
-	if _, err := gitOutput(cacheDir, "worktree", "remove", "--force", path); err != nil {
-		return os.RemoveAll(path)
-	}
-	return nil
-}
 
 // RecoverNested finishes a nesting operation that was interrupted: checkouts left
 // in a ".gitp2p-old-*" sibling are moved back into target, and a leftover

@@ -450,20 +450,17 @@ func TestSyncWithRelativeLocalPath(t *testing.T) {
 	}
 }
 
-// TestInitChownsWorktreeAdminDir: the per-worktree git dir lives inside the
-// cache and must belong to the user, or their own git commands fail there.
-func TestInitChownsWorktreeAdminDir(t *testing.T) {
+// TestInitChownsTheCheckoutsGitDir: the checkout is a repository of its own now,
+// so its .git lives in the target and must belong to the user with the rest.
+func TestInitChownsTheCheckoutsGitDir(t *testing.T) {
 	local, _, target, init := initFixture(t)
 	res, err := Sync(context.Background(), initOpts(local, target, init))
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 	admin := worktreeAdminDir(target)
-	if admin == "" {
-		t.Fatal("worktreeAdminDir returned nothing")
-	}
-	if !strings.Contains(admin, "worktrees") {
-		t.Fatalf("admin dir = %q, want a worktrees/ path", admin)
+	if want := filepath.Join(target, ".git"); !samePath(admin, want) {
+		t.Fatalf("git dir = %q, want %q", admin, want)
 	}
 	// The cache must be usable by the group, not only by root.
 	fi, err := os.Stat(res.Init.Cache.Cache)
@@ -472,30 +469,6 @@ func TestInitChownsWorktreeAdminDir(t *testing.T) {
 	}
 	if fi.Mode().Perm()&0o070 == 0 {
 		t.Fatalf("cache mode = %v, want group write", fi.Mode().Perm())
-	}
-}
-
-// TestWorktreeAdminDirOfABareCache covers the shape the initialiser creates.
-func TestWorktreeAdminDirOfABareCache(t *testing.T) {
-	cache := filepath.Join(t.TempDir(), "cache")
-	if err := initBareCache(cache, "git@example.com:x/y.git"); err != nil {
-		t.Fatal(err)
-	}
-	work := initRepo(t)
-	writeFile(t, work, "a.txt", "a\n")
-	gitT(t, work, "add", "-A")
-	gitT(t, work, "commit", "-q", "-m", "a")
-	head := strings.TrimSpace(gitT(t, work, "rev-parse", "HEAD"))
-	if err := FetchIntoCache(cache, writeBundleOf(t, work, head), nil); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(t.TempDir(), "wt")
-	if _, err := EnsureWorktree(cache, InitRequest{Cache: cache, Commit: head, Branch: "master", Target: target}); err != nil {
-		t.Fatal(err)
-	}
-	admin := worktreeAdminDir(target)
-	if admin == "" || !strings.Contains(admin, filepath.Join(cache, "worktrees")) {
-		t.Fatalf("admin dir = %q, want under %s/worktrees", admin, cache)
 	}
 }
 

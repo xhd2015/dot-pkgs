@@ -379,9 +379,6 @@ func handBackOwnership(o ApplyOptions, res ApplyResult, changes []Change) {
 	} else {
 		chownPaths(o.Dir, o.User, changes)
 	}
-	if admin := worktreeAdminDir(o.Dir); admin != "" {
-		chownTree(admin, o.User)
-	}
 }
 
 // chownPaths hands the files an apply wrote to the user, leaving the rest alone.

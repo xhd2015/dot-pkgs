@@ -595,6 +595,12 @@ func FetchIntoCache(cacheDir, bundlePath string, shallow []string) error {
 // EnsureWorktree makes targetDir a worktree of cacheDir at commit, on branch
 // when that branch is free. A branch already checked out somewhere is not
 // stolen: the worktree is created detached and a warning is reported.
+// EnsureWorktree makes sure the target is a checkout of commit. The target is a
+// **main checkout** — its own .git directory, its own config and hooks — not a
+// linked worktree of a bare cache: a worktree's common config has core.bare=true,
+// which forbids extensions.worktreeConfig and with it every tool that installs
+// per-worktree hooks (lefthook, for one). The cache stays a bare object store; the
+// checkout borrows its objects through .git/objects/info/alternates.
 func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 	res := InitResult{Path: req.Target, Branch: req.Branch}
 	if cacheDir == "" || req.Target == "" || req.Commit == "" {
@@ -604,12 +610,8 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 		return res, fmt.Errorf("gitp2p: commit %s is not in the cache %s", short(req.Commit), cacheDir)
 	}
 
-	// Finish any interrupted nesting before looking at the target, and drop the
-	// stale registration of a temporary checkout it may have left behind.
-	if restored := RecoverNested(req.Target); true {
-		_ = restored
-		_, _ = gitOutput(cacheDir, "worktree", "prune")
-	}
+	// Finish any interrupted nesting before looking at the target.
+	_ = RecoverNested(req.Target)
 
 	if _, err := os.Stat(req.Target); err == nil {
 		entries, readErr := os.ReadDir(req.Target)
@@ -618,6 +620,21 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 		}
 		if len(entries) > 0 {
 			if isCheckout(req.Target) {
+				// A linked worktree of the cache from an older gitp2p: turn it into
+				// a main checkout, keeping its branch and commit.
+				if isLinkedWorktree(req.Target) {
+					converted, convErr := convertLegacyWorktree(cacheDir, req.Target, req.Commit, req.Branch)
+					if convErr != nil {
+						return res, convErr
+					}
+					res.Created = converted.Created
+					res.Detached = converted.Detached
+					res.Branch = converted.Branch
+					recordTarget(cacheDir, req.Target)
+					chownTree(req.Target, req.User)
+					makeGroupWritable(cacheDir)
+					return res, nil
+				}
 				// Already a checkout: nothing to do, the caller continues with a
 				// normal sync.
 				res.Created = false
@@ -639,9 +656,6 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 				res.Branch = ""
 			}
 			chownTree(req.Target, req.User)
-			if admin := worktreeAdminDir(req.Target); admin != "" {
-				chownTree(admin, req.User)
-			}
 			makeGroupWritable(cacheDir)
 			return res, nil
 		}
@@ -649,41 +663,120 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 	if err := mkdirAllOwned(filepath.Dir(req.Target), req.User); err != nil {
 		return res, err
 	}
-
-	args := append(safeDirArgs(cacheDir), "-C", cacheDir, "worktree", "add", "--quiet")
-	if req.Branch != "" {
-		args = append(args, "-B", req.Branch, req.Target, req.Commit)
-	} else {
-		args = append(args, "--detach", req.Target, req.Commit)
+	if err := checkoutAt(cacheDir, req.Target, req.Commit, req.Branch, &res); err != nil {
+		return res, err
 	}
-	if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
-		// The branch is probably checked out in another worktree of the cache.
-		detachedArgs := append(safeDirArgs(cacheDir), "-C", cacheDir, "worktree", "add", "--quiet", "--detach", req.Target, req.Commit)
-		if out2, err2 := exec.Command("git", detachedArgs...).CombinedOutput(); err2 != nil {
-			return res, fmt.Errorf("gitp2p: worktree add %s: %v: %s / %v: %s",
-				req.Target, err, strings.TrimSpace(string(out)), err2, strings.TrimSpace(string(out2)))
+	res.Created = true
+	recordTarget(cacheDir, req.Target)
+	chownTree(req.Target, req.User)
+	// The object store is shared: without group write, only root can add objects,
+	// so a user's own `git fetch` into the checkout fails there too.
+	makeGroupWritable(cacheDir)
+	return res, nil
+}
+
+// isLinkedWorktree reports whether dir is a worktree of another repository: its
+// .git is a file pointing at the common git directory.
+func isLinkedWorktree(dir string) bool {
+	fi, err := os.Stat(filepath.Join(dir, ".git"))
+	return err == nil && !fi.IsDir()
+}
+
+// checkoutAt materialises a main checkout at path from the cache's objects: git
+// init, an alternates entry pointing at the cache (so no object is copied), and a
+// checkout of commit on branch (detached when none is asked for).
+func checkoutAt(cacheDir, path, commit, branch string, res *InitResult) error {
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		return err
+	}
+	if _, err := gitOutput(path, "init", "-q"); err != nil {
+		return fmt.Errorf("gitp2p: init %s: %w", path, err)
+	}
+	if err := addAlternate(path, cacheDir); err != nil {
+		return err
+	}
+	// Keep the cache's origin so the checkout is a normal clone as far as git and
+	// every tool reading remote.origin.url is concerned.
+	if origin := cacheOrigin(cacheDir); origin != "" {
+		_, _ = gitOutput(path, "remote", "add", "origin", origin)
+	}
+	// With the alternates entry in place the objects are already reachable: the
+	// checkout needs no fetch.
+	if branch != "" {
+		if out, err := gitOutput(path, "checkout", "-q", "-f", "-B", branch, commit); err != nil {
+			return fmt.Errorf("gitp2p: checkout %s (%s): %v %s", path, branch, err, strings.TrimSpace(out))
+		}
+	} else {
+		if out, err := gitOutput(path, "checkout", "-q", "-f", "--detach", commit); err != nil {
+			return fmt.Errorf("gitp2p: checkout %s: %v %s", path, err, strings.TrimSpace(out))
 		}
 		res.Detached = true
 		res.Branch = ""
-		res.Warning = fmt.Sprintf("branch %q is already checked out elsewhere in %s; created a detached worktree", req.Branch, cacheDir)
 	}
-	res.Created = true
-	// A freshly checked-out worktree has its index stamped in the same second as
+	// A freshly checked-out tree has its index stamped in the same second as
 	// every file, so git treats all entries as racily clean and the snapshot the
 	// caller asks for next re-hashes the whole tree (1.9 s instead of 0.2 s on a
 	// 20k-file checkout). Settling the index here costs a few milliseconds.
-	_, _ = gitOutput(req.Target, "update-index", "--refresh")
-	// The worktree's own bookkeeping (HEAD, index, FETCH_HEAD, logs) lives inside
-	// the cache, not in the target directory: git creates it as whoever ran
-	// `worktree add` (root here), and a user working in the checkout would then
-	// hit "Permission denied" on the first write.
-	chownTree(req.Target, req.User)
-	if admin := worktreeAdminDir(req.Target); admin != "" {
-		chownTree(admin, req.User)
+	_, _ = gitOutput(path, "update-index", "--refresh")
+	return nil
+}
+
+// addAlternate makes path's repository read objects from the shared cache.
+func addAlternate(path, cacheDir string) error {
+	objects, err := cacheObjectsDir(cacheDir)
+	if err != nil {
+		return err
 	}
-	// The object store is shared: without group write, only root can add objects,
-	// so a user's own `git fetch` into the worktree fails there too.
-	makeGroupWritable(cacheDir)
+	info := filepath.Join(path, ".git", "objects", "info")
+	if err := os.MkdirAll(info, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(info, "alternates"), []byte(objects+"\n"), 0o644)
+}
+
+// cacheObjectsDir answers where a cache keeps its objects: the bare layout the
+// cache is created with, or a plain clone's .git/objects when a repository cloned
+// by other means is adopted as a cache.
+func cacheObjectsDir(cacheDir string) (string, error) {
+	for _, candidate := range []string{filepath.Join(cacheDir, "objects"), filepath.Join(cacheDir, ".git", "objects")} {
+		if fi, err := os.Stat(candidate); err == nil && fi.IsDir() {
+			return filepath.Abs(candidate)
+		}
+	}
+	return "", fmt.Errorf("gitp2p: cache %s has no objects directory", cacheDir)
+}
+
+// cacheOrigin answers the origin url the cache was created for.
+func cacheOrigin(cacheDir string) string {
+	out, err := gitOutput(cacheDir, "config", "--get", "remote.origin.url")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// convertLegacyWorktree turns a linked worktree of an older gitp2p into a main
+// checkout: the .git file goes, its registration is pruned from the cache, and the
+// directory becomes its own repository on the same branch and commit.
+func convertLegacyWorktree(cacheDir, target, commit, branch string) (InitResult, error) {
+	res := InitResult{Path: target, Branch: branch}
+	head := commit
+	if out, err := gitOutput(target, "rev-parse", "HEAD"); err == nil && strings.TrimSpace(out) != "" {
+		head = strings.TrimSpace(out)
+	}
+	if branch == "" {
+		if out, err := gitOutput(target, "symbolic-ref", "--short", "-q", "HEAD"); err == nil {
+			branch = strings.TrimSpace(out)
+		}
+	}
+	if err := os.Remove(filepath.Join(target, ".git")); err != nil && !os.IsNotExist(err) {
+		return res, fmt.Errorf("gitp2p: detach %s: %w", target, err)
+	}
+	_, _ = gitOutput(cacheDir, "worktree", "prune")
+	if err := checkoutAt(cacheDir, target, head, branch, &res); err != nil {
+		return res, err
+	}
+	res.Created = true
 	return res, nil
 }
 
@@ -834,4 +927,20 @@ func parseID(s string) int {
 		n = n*10 + int(r-'0')
 	}
 	return n
+}
+
+// CleanStaleBundles removes the bundle files a previous run left in the temp dir:
+// a request cut in half (a restart, a kill) does not get to run its cleanup, and
+// a first cache fill leaves hundreds of megabytes behind.
+func CleanStaleBundles() int {
+	removed := 0
+	for _, pattern := range []string{"gitp2p-*.bundle", "gitp2p-sync-*.bundle", "gitp2p-cache-*.bundle"} {
+		matches, _ := filepath.Glob(filepath.Join(os.TempDir(), pattern))
+		for _, path := range matches {
+			if err := os.Remove(path); err == nil {
+				removed++
+			}
+		}
+	}
+	return removed
 }

@@ -98,6 +98,35 @@ func ListWorktrees(repo Repo) ([]Worktree, error) {
 		return nil, err
 	}
 	worktrees := parseWorktreeList(out)
+	// A checkout is a repository of its own now, so git's list of the cache no
+	// longer names it: the cache keeps the targets it materialised, and each of
+	// them answers for itself.
+	targets := readTargets(repo.Path)
+	for _, target := range targets {
+		if _, err := os.Stat(target); err != nil {
+			continue
+		}
+		dup := false
+		for _, wt := range worktrees {
+			if samePath(wt.Path, target) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		wt := Worktree{Path: target}
+		if head, err := gitOutput(target, "rev-parse", "HEAD"); err == nil {
+			wt.Head = strings.TrimSpace(head)
+		}
+		if branch, err := gitOutput(target, "symbolic-ref", "--short", "-q", "HEAD"); err == nil {
+			wt.Branch = strings.TrimSpace(branch)
+		} else {
+			wt.Detached = true
+		}
+		worktrees = append(worktrees, wt)
+	}
 	for i := range worktrees {
 		if samePath(worktrees[i].Path, repo.Path) {
 			worktrees[i].Cache = true
@@ -107,6 +136,47 @@ func ListWorktrees(repo Repo) ([]Worktree, error) {
 		}
 	}
 	return worktrees, nil
+}
+
+// targetsFile is where a cache remembers the checkouts it materialised: with a
+// main checkout there is no git worktree registration to ask.
+const targetsFile = "gitp2p-targets"
+
+// readTargets lists the checkouts a cache has created.
+func readTargets(cacheDir string) []string {
+	data, err := os.ReadFile(filepath.Join(cacheDir, targetsFile))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || seen[line] {
+			continue
+		}
+		seen[line] = true
+		out = append(out, line)
+	}
+	return out
+}
+
+// recordTarget remembers that cacheDir serves a checkout at target.
+func recordTarget(cacheDir, target string) {
+	if cacheDir == "" || target == "" {
+		return
+	}
+	for _, existing := range readTargets(cacheDir) {
+		if samePath(existing, target) {
+			return
+		}
+	}
+	f, err := os.OpenFile(filepath.Join(cacheDir, targetsFile), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(target + "\n")
 }
 
 // samePath compares two paths after resolving symlinks: git prints the real

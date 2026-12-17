@@ -114,9 +114,19 @@ func TestInitCreatesWorktreeFromCache(t *testing.T) {
 	if res.Init.CloneBytes == 0 {
 		t.Fatal("clone bytes = 0, expected the history to travel")
 	}
-	// The target is a worktree of the cache, not an independent clone.
-	if got := gitT(t, target, "rev-parse", "--git-common-dir"); !strings.Contains(got, "demo.git") && !strings.Contains(got, filepath.Join(cacheRoot, "demo")) {
-		t.Fatalf("common dir = %q, expected the cache", got)
+	// The target is a main checkout of its own, borrowing objects from the cache.
+	if got := strings.TrimSpace(gitT(t, target, "rev-parse", "--git-common-dir")); got != ".git" {
+		t.Fatalf("git common dir = %q, want the checkout's own .git", got)
+	}
+	if fi, err := os.Stat(filepath.Join(target, ".git")); err != nil || !fi.IsDir() {
+		t.Fatalf("the checkout's .git is not a directory: %v %v", fi, err)
+	}
+	alternates, err := os.ReadFile(filepath.Join(target, ".git", "objects", "info", "alternates"))
+	if err != nil {
+		t.Fatalf("no alternates file: %v", err)
+	}
+	if !strings.Contains(string(alternates), res.Init.Cache.Cache) {
+		t.Fatalf("alternates = %q, want the cache's objects", alternates)
 	}
 	// The dirty state travelled too: init is "clone + dirty copy".
 	if got := strings.TrimSpace(gitT(t, target, "show", "HEAD:mod.txt")); got != "one" {
@@ -341,9 +351,10 @@ func TestInitIsIdempotent(t *testing.T) {
 	}
 }
 
-// TestEnsureWorktreeDetachedWhenBranchBusy: a branch already checked out in the
-// cache is not stolen; the worktree is created detached with a warning.
-func TestEnsureWorktreeDetachedWhenBranchBusy(t *testing.T) {
+// TestEnsureCheckoutFromAPlainCache: a plain clone adopted as a cache has its
+// objects under .git/objects; the checkout still borrows them, and a branch of the
+// same name in the cache is no conflict — every checkout has its own refs.
+func TestEnsureCheckoutFromAPlainCache(t *testing.T) {
 	local, cacheRoot, target, init := initFixture(t)
 	first, err := Sync(context.Background(), initOpts(local, target, init))
 	if err != nil {
@@ -362,16 +373,16 @@ func TestEnsureWorktreeDetachedWhenBranchBusy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureWorktree: %v", err)
 	}
-	if !res.Detached {
-		t.Fatalf("expected a detached worktree, got %+v", res)
-	}
-	if res.Warning == "" {
-		t.Fatal("a detached fallback must warn")
+	if res.Detached {
+		t.Fatalf("a branch is not exclusive any more, got %+v", res)
 	}
 	if !isCheckout(target + "-2") {
-		t.Fatal("no worktree was created")
+		t.Fatal("no checkout was created")
 	}
-	// The original checkout still owns its branch.
+	if got := strings.TrimSpace(gitT(t, target+"-2", "rev-parse", "--abbrev-ref", "HEAD")); got != "master" {
+		t.Fatalf("new checkout is on %q, want master", got)
+	}
+	// The cache's own checkout is untouched.
 	if got := strings.TrimSpace(gitT(t, plain, "rev-parse", "--abbrev-ref", "HEAD")); got != "master" {
 		t.Fatalf("the cache's own checkout moved to %q", got)
 	}
@@ -412,3 +423,106 @@ func readFile(t *testing.T, dir, name string) string {
 }
 
 var _ = fmt.Sprintf
+
+// TestEnsureWorktreeMakesAMainCheckout: the checkout is a repository of its own
+// (its .git is a directory), borrowing the cache's objects through alternates —
+// no object is copied, and core.bare is absent so extensions.worktreeConfig works.
+func TestEnsureWorktreeMakesAMainCheckout(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "cache")
+	if err := initBareCache(cache, "git@example.com:x/y.git"); err != nil {
+		t.Fatal(err)
+	}
+	work := initRepo(t)
+	writeFile(t, work, "a.txt", "a\n")
+	gitT(t, work, "add", "-A")
+	gitT(t, work, "commit", "-q", "-m", "a")
+	head := strings.TrimSpace(gitT(t, work, "rev-parse", "HEAD"))
+	if err := FetchIntoCache(cache, writeBundleOf(t, work, head), nil); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "proj")
+	res, err := EnsureWorktree(cache, InitRequest{Cache: cache, Commit: head, Branch: "master", Target: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Created || res.Detached {
+		t.Fatalf("result = %+v", res)
+	}
+	if fi, err := os.Stat(filepath.Join(target, ".git")); err != nil || !fi.IsDir() {
+		t.Fatalf("the checkout has no .git directory: %v %v", fi, err)
+	}
+	// Objects come from the cache, not from a copy.
+	alternates, err := os.ReadFile(filepath.Join(target, ".git", "objects", "info", "alternates"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(alternates)) != filepath.Join(cache, "objects") {
+		t.Fatalf("alternates = %q", alternates)
+	}
+	packs, _ := filepath.Glob(filepath.Join(target, ".git", "objects", "pack", "*.pack"))
+	if len(packs) != 0 {
+		t.Fatalf("objects were copied into the checkout: %v", packs)
+	}
+	// core.bare is not true any more, so per-worktree config is allowed again.
+	if out := strings.TrimSpace(gitT(t, target, "config", "--get", "core.bare")); out == "true" {
+		t.Fatalf("core.bare = %q, want a main checkout", out)
+	}
+	if out := strings.TrimSpace(gitT(t, target, "config", "--get", "remote.origin.url")); out == "" {
+		t.Fatal("origin was not carried over from the cache")
+	}
+	// The cache knows which checkout it serves.
+	if got := readTargets(cache); len(got) != 1 || !samePath(got[0], target) {
+		t.Fatalf("targets = %v", got)
+	}
+}
+
+// TestEnsureWorktreeConvertsALinkedWorktree: an existing linked worktree of the
+// cache becomes a main checkout, on the same branch and commit, and its worktree
+// registration is pruned.
+func TestEnsureWorktreeConvertsALinkedWorktree(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "cache")
+	if err := initBareCache(cache, "git@example.com:x/y.git"); err != nil {
+		t.Fatal(err)
+	}
+	work := initRepo(t)
+	writeFile(t, work, "a.txt", "a\n")
+	gitT(t, work, "add", "-A")
+	gitT(t, work, "commit", "-q", "-m", "a")
+	head := strings.TrimSpace(gitT(t, work, "rev-parse", "HEAD"))
+	if err := FetchIntoCache(cache, writeBundleOf(t, work, head), nil); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "legacy")
+	// A linked worktree, the shape older gitp2p created.
+	if out, err := gitOutput(cache, "worktree", "add", "--quiet", "-b", "master", target, head); err != nil {
+		t.Fatalf("worktree add: %v %s", err, out)
+	}
+	if !isLinkedWorktree(target) {
+		t.Fatal("precondition: the target is a linked worktree")
+	}
+	writeFile(t, target, "keep.txt", "keep me\n")
+
+	res, err := EnsureWorktree(cache, InitRequest{Cache: cache, Commit: head, Branch: "master", Target: target})
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	if !res.Created {
+		t.Fatalf("result = %+v", res)
+	}
+	if isLinkedWorktree(target) {
+		t.Fatal("the target is still a linked worktree")
+	}
+	if got := strings.TrimSpace(gitT(t, target, "rev-parse", "--abbrev-ref", "HEAD")); got != "master" {
+		t.Fatalf("branch = %q", got)
+	}
+	if got := strings.TrimSpace(gitT(t, target, "rev-parse", "HEAD")); got != head {
+		t.Fatalf("head = %q, want %q", got, head)
+	}
+	if got := readFile(t, target, "keep.txt"); got != "keep me\n" {
+		t.Fatalf("the checkout's own file was lost: %q", got)
+	}
+	// The cache no longer lists it as a worktree.
+	if out := gitT(t, cache, "worktree", "list", "--porcelain"); strings.Contains(out, target) {
+		t.Fatalf("the worktree registration is still there:\n%s", out)
+	}
+}
