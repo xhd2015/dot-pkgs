@@ -188,6 +188,12 @@ func (h *handler) serveFacts(w http.ResponseWriter, r *http.Request, encoded str
 		_ = json.NewEncoder(w).Encode(Facts{Path: path, State: state})
 		return
 	}
+	// A linked worktree of an older gitp2p becomes a main checkout here: a fact
+	// read is the first thing every status and sync does, so an existing pod is
+	// migrated without anyone asking for it.
+	if _, convErr := ensureMainCheckout(path); convErr != nil {
+		h.opts.Warnf("gitp2p: convert %s from its cache: %v", path, convErr)
+	}
 	facts, err := ServerFacts(path, req)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

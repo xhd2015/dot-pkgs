@@ -675,6 +675,39 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 	return res, nil
 }
 
+// ensureMainCheckout converts a legacy linked worktree into a main checkout, and
+// leaves anything else alone. It is the migration hook: a fact read or an apply on
+// such a checkout runs it once, so an existing pod is fixed without a re-mirror.
+func ensureMainCheckout(dir string) (bool, error) {
+	if !isLinkedWorktree(dir) {
+		return false, nil
+	}
+	common, err := linkedCommonDir(dir)
+	if err != nil {
+		return false, err
+	}
+	if _, err := convertLegacyWorktree(common, dir, "", ""); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// linkedCommonDir answers the cache a linked worktree belongs to.
+func linkedCommonDir(dir string) (string, error) {
+	out, err := gitOutput(dir, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	common := strings.TrimSpace(out)
+	if common == "" {
+		return "", fmt.Errorf("gitp2p: %s has no common git dir", dir)
+	}
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(dir, common)
+	}
+	return filepath.Clean(common), nil
+}
+
 // isLinkedWorktree reports whether dir is a worktree of another repository: its
 // .git is a file pointing at the common git directory.
 func isLinkedWorktree(dir string) bool {

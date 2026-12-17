@@ -526,3 +526,39 @@ func TestEnsureWorktreeConvertsALinkedWorktree(t *testing.T) {
 		t.Fatalf("the worktree registration is still there:\n%s", out)
 	}
 }
+
+// TestEnsureMainCheckoutConvertsOnce: the migration hook converts a linked
+// worktree and then does nothing on the next call.
+func TestEnsureMainCheckoutConvertsOnce(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "cache")
+	if err := initBareCache(cache, "git@example.com:x/y.git"); err != nil {
+		t.Fatal(err)
+	}
+	work := initRepo(t)
+	writeFile(t, work, "a.txt", "a\n")
+	gitT(t, work, "add", "-A")
+	gitT(t, work, "commit", "-q", "-m", "a")
+	head := strings.TrimSpace(gitT(t, work, "rev-parse", "HEAD"))
+	if err := FetchIntoCache(cache, writeBundleOf(t, work, head), nil); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "linked")
+	if out, err := gitOutput(cache, "worktree", "add", "--quiet", "-b", "master", target, head); err != nil {
+		t.Fatalf("worktree add: %v %s", err, out)
+	}
+	converted, err := ensureMainCheckout(target)
+	if err != nil || !converted {
+		t.Fatalf("converted=%v err=%v", converted, err)
+	}
+	if isLinkedWorktree(target) {
+		t.Fatal("still a linked worktree")
+	}
+	again, err := ensureMainCheckout(target)
+	if err != nil || again {
+		t.Fatalf("a second call did something: converted=%v err=%v", again, err)
+	}
+	// A directory that is not a checkout at all is left alone.
+	if converted, err := ensureMainCheckout(filepath.Join(t.TempDir(), "plain")); err != nil || converted {
+		t.Fatalf("plain dir: converted=%v err=%v", converted, err)
+	}
+}

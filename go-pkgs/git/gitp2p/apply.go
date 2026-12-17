@@ -161,12 +161,8 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	// A linked worktree of an older gitp2p becomes a checkout of its own before
 	// the sync touches it: its common config has core.bare=true, which forbids the
 	// per-worktree settings a repository's own tooling may need.
-	if isLinkedWorktree(o.Dir) {
-		if common, convErr := linkedWorktreeCommonDir(o); convErr == nil && common != "" {
-			if _, err := convertLegacyWorktree(common, o.Dir, "", ""); err != nil {
-				return res, fmt.Errorf("apply: detach %s from its cache: %w", o.Dir, err)
-			}
-		}
+	if _, err := ensureMainCheckout(o.Dir); err != nil {
+		return res, fmt.Errorf("apply: detach %s from its cache: %w", o.Dir, err)
 	}
 
 	headBefore, err := gitIn(o, "rev-parse", "HEAD")
@@ -508,24 +504,6 @@ func treeFiles(dir, rev string) (map[string]struct{}, error) {
 }
 
 // gitIn runs one git command on the checkout with the request's timeout.
-// linkedWorktreeCommonDir answers the cache a linked worktree belongs to.
-// --path-format=absolute is not available on every git, so a relative answer is
-// resolved against the checkout.
-func linkedWorktreeCommonDir(o ApplyOptions) (string, error) {
-	out, err := gitIn(o, "rev-parse", "--git-common-dir")
-	if err != nil {
-		return "", err
-	}
-	dir := strings.TrimSpace(out)
-	if dir == "" {
-		return "", fmt.Errorf("no common dir")
-	}
-	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(o.Dir, dir)
-	}
-	return filepath.Clean(dir), nil
-}
-
 func gitIn(o ApplyOptions, args ...string) (string, error) {
 	out, err := gitOutputTimeout(o.Dir, o.Timeout, args...)
 	if err != nil {
