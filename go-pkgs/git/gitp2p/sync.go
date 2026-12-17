@@ -424,7 +424,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		// untouched (equal to its own HEAD) or exactly what a previous sync put
 		// there.
 		remoteUntouched := remote.HeadTree != "" && remote.Tree == remote.HeadTree
-		remoteIsOurs := remote.LastSyncTree != "" && remote.Tree == remote.LastSyncTree
+		remoteIsOurs := remote.LastAppliedTree != "" && remote.Tree == remote.LastAppliedTree
 		if !remoteUntouched && !remoteIsOurs && !o.Force {
 			return res, &ConflictError{
 				Reason: fmt.Sprintf("remote has %d uncommitted path(s) this machine never pushed", remote.Dirty),

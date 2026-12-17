@@ -37,8 +37,10 @@ type Facts struct {
 	HeadTree string `json:"head_tree,omitempty"`
 	// Tree is the working-tree snapshot tree (see Snapshot).
 	Tree string `json:"tree,omitempty"`
-	// LastSyncTree is the tree of the last snapshot a sync applied here.
-	LastSyncTree string `json:"last_sync_tree,omitempty"`
+	// LastAppliedTree is the tree of the last snapshot applied here. The name is
+	// neutral on purpose: the field travels in machine-readable output, where the
+	// caller's own verb (mirror) is the one that should be read.
+	LastAppliedTree string `json:"last_applied_tree,omitempty"`
 	// Dirty counts the paths a sync would look at.
 	Dirty int `json:"dirty"`
 	// SkippedExecutables are the executable binaries left out of the snapshot:
@@ -105,7 +107,7 @@ func ServerFacts(dir string, req FactsRequest) (Facts, error) {
 	facts.GitDir = gitDir
 	facts.Mapping = ReadOwner(gitDir)
 	if out, err := gitOutput(dir, "rev-parse", "-q", "--verify", "refs/gitp2p/last-sync^{tree}"); err == nil {
-		facts.LastSyncTree = strings.TrimSpace(out)
+		facts.LastAppliedTree = strings.TrimSpace(out)
 	}
 	return facts, nil
 }
