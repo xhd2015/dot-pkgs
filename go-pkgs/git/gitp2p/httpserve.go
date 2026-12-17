@@ -191,8 +191,11 @@ func (h *handler) serveFacts(w http.ResponseWriter, r *http.Request, encoded str
 	// A linked worktree of an older gitp2p becomes a main checkout here: a fact
 	// read is the first thing every status and sync does, so an existing pod is
 	// migrated without anyone asking for it.
-	if _, convErr := ensureMainCheckout(path); convErr != nil {
+	if converted, convErr := ensureMainCheckout(path); convErr != nil {
 		h.opts.Warnf("gitp2p: convert %s from its cache: %v", path, convErr)
+	} else if converted && req.User != "" {
+		chownTree(path, req.User)
+		chownTree(filepath.Join(path, ".git"), req.User)
 	}
 	facts, err := ServerFacts(path, req)
 	if err != nil {

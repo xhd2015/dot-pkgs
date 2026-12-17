@@ -386,6 +386,9 @@ func handBackOwnership(o ApplyOptions, res ApplyResult, changes []Change) {
 	} else {
 		chownPaths(o.Dir, o.User, changes)
 	}
+	// The checkout is a repository of its own now: its .git lives in the target and
+	// has to belong to the same user, or their own git commands fail on it.
+	chownTree(filepath.Join(o.Dir, ".git"), o.User)
 }
 
 // chownPaths hands the files an apply wrote to the user, leaving the rest alone.
