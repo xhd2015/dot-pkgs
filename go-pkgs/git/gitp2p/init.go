@@ -646,7 +646,7 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 			return res, nil
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(req.Target), 0o755); err != nil {
+	if err := mkdirAllOwned(filepath.Dir(req.Target), req.User); err != nil {
 		return res, err
 	}
 
@@ -685,6 +685,57 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 	// so a user's own `git fetch` into the worktree fails there too.
 	makeGroupWritable(cacheDir)
 	return res, nil
+}
+
+// missingParents lists dir and the ancestors of dir that do not exist yet, so a
+// caller can tell what it is about to create.
+func missingParents(dir string) []string {
+	var missing []string
+	for p := filepath.Clean(dir); ; p = filepath.Dir(p) {
+		if _, err := os.Stat(p); err == nil {
+			break
+		}
+		missing = append(missing, p)
+		if next := filepath.Dir(p); next == p {
+			break
+		}
+	}
+	return missing
+}
+
+// mkdirAllOwned creates dir with its missing parents and hands the levels it
+// created to user.
+//
+// A checkout usually sits a few levels below the user's home, and those levels
+// are created here by the server: root-owned directories would leave the user
+// unable to create anything next to their own checkout. Only the levels made
+// here are touched: an existing directory (their home, a project folder) never
+// changes owner.
+func mkdirAllOwned(dir, user string) error {
+	created := missingParents(dir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for _, p := range created {
+		chownPath(p, user)
+	}
+	return nil
+}
+
+// chownPath changes one path's ownership to user, best effort.
+func chownPath(path, user string) {
+	if user == "" {
+		return
+	}
+	u, err := userpkg.Lookup(user)
+	if err != nil {
+		return
+	}
+	uid, gid := parseID(u.Uid), parseID(u.Gid)
+	if uid < 0 || gid < 0 {
+		return
+	}
+	_ = os.Chown(path, uid, gid)
 }
 
 // worktreeAdminDir reports the per-worktree git directory of a checkout (the one

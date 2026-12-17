@@ -308,6 +308,33 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 				Kind:   "remote-missing",
 			}
 		}
+		if o.DryRun {
+			// A dry run must not create anything. Creating the checkout just to compare
+			// against it would make the preview the first sync: describe the plan from
+			// the local side instead and stop before any remote comparison, which has
+			// nothing to compare against yet.
+			local, snapErr := TakeSnapshot(localDir, SnapshotOptions{
+				Excludes:       remote.EffectiveIgnored,
+				IncludeIgnored: o.Force,
+				MaxPaths:       o.MaxPaths,
+			})
+			if snapErr != nil {
+				return res, snapErr
+			}
+			res.Local = local
+			res.Remote = remote
+			res.LocalIgnored = localIgnored
+			res.Mode = mode
+			res.EffectiveIgnored = remote.EffectiveIgnored
+			res.Paths = local.Dirty
+			res.Bytes = local.Bytes
+			res.Action = "init"
+			res.Init = &InitReport{RemoteState: state}
+			o.stage("init-plan", res)
+			mark("init-plan")
+			total()
+			return res, nil
+		}
 		if o.Initializer == nil {
 			return res, fmt.Errorf("gitp2p sync: remote path is %s and no initializer is available", state)
 		}
