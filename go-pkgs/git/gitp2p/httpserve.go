@@ -561,6 +561,10 @@ func (h *handler) serveClaim(w http.ResponseWriter, r *http.Request, encoded str
 		http.Error(w, "record mapping: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// The claim runs as the server's user, after the apply has already handed the
+	// checkout back: without this the record is the one root-owned file left in
+	// the user's .git (and their next `git status` reads it as root-written).
+	chownPath(filepath.Join(gitDir, ownerFile), req.User)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"owner": ReadOwner(gitDir)})
 }
