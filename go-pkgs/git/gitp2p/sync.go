@@ -190,8 +190,10 @@ type SyncResult struct {
 	Paths   int
 	Noop    bool
 	Applied *SyncResponse
-	// Timings breaks the run down by stage (remote-facts, local-facts, bundle,
-	// apply, claim), so a slow sync can be read instead of guessed at.
+	// Timings breaks the run down by stage (remote-facts, local-facts, fetch,
+	// snapshot, bundle, apply, claim), so a slow sync can be read instead of
+	// guessed at. The server's own apply reports its steps (backup-branch,
+	// backup, applied) with their own ms.
 	Timings []Timing
 }
 
@@ -414,6 +416,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
 			return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
 		}
+		mark("fetch")
 		res.State, res.Ahead, res.Behind, err = Classify(scratch, local.Head, remote.Head)
 		if err != nil {
 			return res, err
@@ -491,6 +494,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	if err != nil {
 		return res, err
 	}
+	mark("snapshot")
 	// The snapshot commit is dangling by design, so a plain "fetch <path> <sha>"
 	// would be refused (unadvertised object). Publishing it under a transient ref
 	// for the duration of the fetch keeps both properties: no lasting local
@@ -519,6 +523,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 			if err := o.Fetcher.Fetch(ctx, remotePath, remote.Head, scratch); err != nil {
 				return res, fmt.Errorf("fetch %s from %s: %w", remote.Head, o.Remote, err)
 			}
+			mark("fetch")
 		}
 		builder = scratch
 	}

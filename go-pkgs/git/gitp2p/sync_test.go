@@ -67,6 +67,8 @@ type dirUploader struct {
 	dir   string
 	calls int
 	last  SyncRequest
+	// steps records the apply's step events when a test wants to see them.
+	steps []string
 }
 
 func (u *dirUploader) UploadSync(ctx context.Context, req SyncRequest, bundle []byte) (SyncResponse, error) {
@@ -87,6 +89,7 @@ func (u *dirUploader) UploadSync(ctx context.Context, req SyncRequest, bundle []
 	}
 	res, err := ApplyBundle(ApplyOptions{
 		Dir:        u.dir,
+		User:       req.User,
 		Source:     req.Source,
 		Host:       req.Host,
 		BundlePath: name,
@@ -94,6 +97,9 @@ func (u *dirUploader) UploadSync(ctx context.Context, req SyncRequest, bundle []
 		Snapshot:   req.Snapshot,
 		Ignored:    req.Ignored,
 		Force:      req.Force,
+		OnStep: func(name string, _ map[string]any) {
+			u.steps = append(u.steps, name)
+		},
 	})
 	if err != nil {
 		return SyncResponse{}, err

@@ -161,8 +161,11 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 	// A linked worktree of an older gitp2p becomes a checkout of its own before
 	// the sync touches it: its common config has core.bare=true, which forbids the
 	// per-worktree settings a repository's own tooling may need.
-	if _, err := ensureMainCheckout(o.Dir); err != nil {
-		return res, fmt.Errorf("apply: detach %s from its cache: %w", o.Dir, err)
+	if converted, convErr := ensureMainCheckout(o.Dir); convErr != nil {
+		return res, fmt.Errorf("apply: detach %s from its cache: %w", o.Dir, convErr)
+	} else if converted && o.User != "" {
+		// The conversion checked the tree out as the server's user (root).
+		chownTree(o.Dir, o.User)
 	}
 
 	headBefore, err := gitIn(o, "rev-parse", "HEAD")
@@ -233,23 +236,45 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 			"paths":   res.Discarded.Paths,
 			"files":   res.Discarded.Files,
 		})
-		// A backup protects remote work. When nothing on the remote is being
-		// replaced there is nothing to protect, and the backup of an unchanged
-		// checkout costs a full-tree snapshot.
-		nothingToProtect := res.Discarded.Commits == 0 && len(res.Discarded.Paths) == 0 && len(res.Discarded.Files) == 0
-		if !o.NoBackup && !nothingToProtect {
-			backup, backupErr := CreateBackup(o.Dir)
-			if backupErr != nil {
-				return res, fmt.Errorf("apply: refusing to force without a backup: %w", backupErr)
+		// A backup protects remote work, and the two kinds of work need two kinds
+		// of protection. Commits only have to stay reachable — a branch at the old
+		// HEAD is the whole backup and costs nothing. Uncommitted state needs a
+		// snapshot of the working tree, and that is the expensive part (a whole
+		// tree, even when one file changed), so it is taken only when there is
+		// such state to protect. A diverged history has commits and nothing dirty:
+		// it used to pay for the snapshot anyway.
+		if !o.NoBackup {
+			if res.Discarded.Commits > 0 {
+				started := time.Now()
+				branchBackup, branchErr := CreateCommitBackup(o.Dir, res.Discarded.Commits)
+				if branchErr != nil {
+					return res, fmt.Errorf("apply: refusing to force without a backup: %w", branchErr)
+				}
+				res.Backup = &branchBackup
+				o.onStep("backup-branch", map[string]any{
+					"branch":   branchBackup.Branch,
+					"head":     branchBackup.Head,
+					"commits":  branchBackup.Commits,
+					"ms":       time.Since(started).Milliseconds(),
+					"recovery": branchBackup.RecoveryLines(),
+				})
 			}
-			res.Backup = &backup
-			o.onStep("backup", map[string]any{
-				"path":     backup.Path,
-				"branch":   backup.Branch,
-				"paths":    backup.Paths,
-				"snapshot": backup.Snapshot,
-				"recovery": backup.RecoveryLines(),
-			})
+			if len(res.Discarded.Paths) > 0 || len(res.Discarded.Files) > 0 {
+				started := time.Now()
+				backup, backupErr := CreateBackup(o.Dir, o.Ignored)
+				if backupErr != nil {
+					return res, fmt.Errorf("apply: refusing to force without a backup: %w", backupErr)
+				}
+				res.Backup = &backup
+				o.onStep("backup", map[string]any{
+					"path":     backup.Path,
+					"branch":   backup.Branch,
+					"paths":    backup.Paths,
+					"snapshot": backup.Snapshot,
+					"ms":       time.Since(started).Milliseconds(),
+					"recovery": backup.RecoveryLines(),
+				})
+			}
 		}
 	}
 
@@ -351,8 +376,10 @@ func ApplyBundle(o ApplyOptions) (ApplyResult, error) {
 		"paths":  res.Paths,
 		"ms":     res.Ms,
 	})
-	handBackOwnership(o, res, changes)
+	// The owner record goes in first: it is written as the server's user, and the
+	// hand-back below (which chowns the .git tree) is what makes it the user's.
 	recordOwner(o)
+	handBackOwnership(o, res, changes)
 	return res, nil
 }
 
@@ -381,14 +408,40 @@ func handBackOwnership(o ApplyOptions, res ApplyResult, changes []Change) {
 	// ownership. A file-only apply wrote just the paths that differ, and walking
 	// the other twenty thousand entries (a chown each) is the difference between
 	// 0.4 s and 0.02 s on a large checkout.
-	if strings.HasPrefix(res.Action, "ff") || len(changes) == 0 {
+	applied := appliedOwnershipPaths(changes, res.Discarded)
+	if strings.HasPrefix(res.Action, "ff") || len(applied) == 0 {
 		chownTree(o.Dir, o.User)
 	} else {
-		chownPaths(o.Dir, o.User, changes)
+		chownPaths(o.Dir, o.User, applied)
 	}
 	// The checkout is a repository of its own now: its .git lives in the target and
 	// has to belong to the same user, or their own git commands fail on it.
 	chownTree(filepath.Join(o.Dir, ".git"), o.User)
+}
+
+// appliedOwnershipPaths is every path an apply may have written as the server's
+// user. That is more than the client's own edits: a forced sync also rewrites the
+// remote's dirty paths back to the committed content, and read-tree does that as
+// root — those paths are exactly what `discard` reports, and leaving them out of
+// the chown set is how a mirrored checkout ends up with root-owned directories.
+func appliedOwnershipPaths(changes []Change, discarded *Discarded) []Change {
+	if discarded == nil || len(discarded.Paths) == 0 {
+		return changes
+	}
+	seen := make(map[string]struct{}, len(changes))
+	out := make([]Change, 0, len(changes)+len(discarded.Paths))
+	for _, c := range changes {
+		seen[c.Path] = struct{}{}
+		out = append(out, c)
+	}
+	for _, p := range discarded.Paths {
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, Change{Path: p})
+	}
+	return out
 }
 
 // chownPaths hands the files an apply wrote to the user, leaving the rest alone.

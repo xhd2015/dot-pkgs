@@ -11,35 +11,69 @@ import (
 
 // Backup is a recovery point created before a forced sync overwrites the remote.
 //
-// It is a real git branch pointing at a commit whose tree is the remote's whole
-// working tree at that moment, plus a worktree registered for it in the temp
-// directory. The worktree is registered without checking anything out: the
-// commit already carries the content, and materialising tens of thousands of
-// files is exactly the cost a backup must not pay. `checkout: git -C <path>
-// checkout -f` brings the files back on demand.
+// There are two kinds, by what had to be protected:
+//
+//   - commits only: Branch points at the commit the checkout was on. Nothing is
+//     copied — the commits are already in the object store, and a branch is what
+//     keeps them reachable (Path and Snapshot stay empty).
+//   - uncommitted state: Snapshot is a commit whose tree is the working tree at
+//     that moment and Branch's parent is Head; Path is a worktree registered for
+//     it in the temp directory. The worktree is registered without checking
+//     anything out: the commit already carries the content, and materialising
+//     tens of thousands of files is exactly the cost a backup must not pay.
+//     `checkout: git -C <path> checkout -f` brings the files back on demand.
 type Backup struct {
-	// Path is the worktree holding the pre-sync content.
-	Path string `json:"path"`
+	// Path is the worktree holding the pre-sync content (worktree backups only).
+	Path string `json:"path,omitempty"`
 	// Branch is gitp2p-backup-<ts>; its parent is the commit that was discarded.
 	Branch string `json:"branch"`
-	// Snapshot is the commit recording the working tree.
-	Snapshot string `json:"snapshot"`
+	// Snapshot is the commit recording the working tree (worktree backups only).
+	Snapshot string `json:"snapshot,omitempty"`
 	// Head is the commit the checkout was on.
 	Head string `json:"head"`
 	// Paths is how many uncommitted paths the backup preserved.
-	Paths int `json:"paths"`
+	Paths int `json:"paths,omitempty"`
+	// Commits is how many commits the branch keeps reachable.
+	Commits int `json:"commits,omitempty"`
 }
 
-// CreateBackup records the checkout's current state before a forced overwrite.
-//
-// Exclusions are ignored here on purpose: a backup must be complete, including
-// build output the sync itself would never carry.
-func CreateBackup(dir string) (Backup, error) {
+// CreateCommitBackup keeps the commits a forced sync is about to drop reachable:
+// a branch at HEAD is the whole backup, and it costs nothing compared to the
+// snapshot an earlier version took for every discard (a whole working tree,
+// build output included, which is what made a diverged mirror take minutes).
+func CreateCommitBackup(dir string, commits int) (Backup, error) {
 	var b Backup
-	// Everything, including build output the sync would normally skip: a forced
-	// sync may delete exactly those files, so the backup must hold them.
-	full := SnapshotOptions{Excludes: []string{}, IncludeIgnored: true}
-	snap, err := TakeSnapshot(dir, full)
+	head, err := gitOutput(dir, "rev-parse", "HEAD")
+	if err != nil {
+		return b, fmt.Errorf("gitp2p backup: read HEAD: %w", err)
+	}
+	b.Head = strings.TrimSpace(head)
+	b.Branch = backupBranchName(dir)
+	b.Commits = commits
+	if out, err := gitOutput(dir, "branch", b.Branch, b.Head); err != nil {
+		return b, fmt.Errorf("gitp2p backup: branch %s at %s: %v: %s", b.Branch, short(b.Head), err, strings.TrimSpace(out))
+	}
+	return b, nil
+}
+
+// backupBranchName picks the branch a backup gets, suffixing the pid when a
+// backup already took this second's name.
+func backupBranchName(dir string) string {
+	base := "gitp2p-backup-" + time.Now().Format("20060102-150405")
+	if _, err := gitOutput(dir, "rev-parse", "-q", "--verify", "refs/heads/"+base); err != nil {
+		return base
+	}
+	return fmt.Sprintf("%s-%d", base, os.Getpid())
+}
+
+// CreateBackup records the checkout's uncommitted state before a forced
+// overwrite: a commit carrying the working tree, and a worktree registered for
+// it. excludes is the sync's effective ignore set — build output the sync would
+// never carry stays out of the backup too, and hashing a node_modules tree is
+// what made a forced sync of a diverged history take minutes.
+func CreateBackup(dir string, excludes []string) (Backup, error) {
+	var b Backup
+	snap, err := TakeSnapshot(dir, SnapshotOptions{Excludes: excludes, IncludeIgnored: false})
 	if err != nil {
 		return b, err
 	}
@@ -48,18 +82,11 @@ func CreateBackup(dir string) (Backup, error) {
 	}
 
 	ts := time.Now().Format("20060102-150405")
-	branch := "gitp2p-backup-" + ts
+	branch := backupBranchName(dir)
 	b.Path = filepath.Join(os.TempDir(), branch)
 	b.Branch = branch
 	b.Head = snap.Head
 	b.Paths = snap.Dirty
-
-	// Remove a stale worktree directory from an earlier run with the same name.
-	if _, statErr := os.Stat(b.Path); statErr == nil {
-		branch = fmt.Sprintf("%s-%d", branch, os.Getpid())
-		b.Branch = branch
-		b.Path = filepath.Join(os.TempDir(), branch)
-	}
 
 	snapCommit, err := gitOutput(dir, "commit-tree", snap.Tree, "-p", snap.Head, "-m", "gitp2p backup "+ts)
 	if err != nil {
@@ -81,6 +108,14 @@ func CreateBackup(dir string) (Backup, error) {
 
 // RecoveryLines are the commands a human needs to inspect or restore a backup.
 func (b Backup) RecoveryLines() []string {
+	if b.Path == "" {
+		// Commits only: the branch is the backup.
+		return []string{
+			"inspect : git log --oneline " + b.Branch,
+			"restore : git checkout " + b.Branch + "   (or: git reset --hard " + b.Branch + ")",
+			"cleanup : git branch -D " + b.Branch,
+		}
+	}
 	return []string{
 		"checkout: git -C " + b.Path + " checkout -f",
 		"inspect : git -C " + b.Path + " status",

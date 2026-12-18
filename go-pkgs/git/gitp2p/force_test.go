@@ -80,7 +80,7 @@ func TestBackupDiffEqualsPreSyncStatus(t *testing.T) {
 	writeFile(t, remote, "new-on-pod.txt", "new\n")
 	preStatus := statusPorcelain(t, remote)
 
-	backup, err := CreateBackup(remote)
+	backup, err := CreateBackup(remote, nil)
 	if err != nil {
 		t.Fatalf("CreateBackup: %v", err)
 	}
@@ -150,15 +150,17 @@ func TestForceKeepsDiscardedCommitsReachable(t *testing.T) {
 	if _, err := gitOutput(remote, "cat-file", "-e", remoteCommit+"^{commit}"); err != nil {
 		t.Fatalf("discarded commit is no longer in the repository: %v", err)
 	}
-	if _, err := gitOutput(remote, "merge-base", "--is-ancestor", remoteCommit, backup.Snapshot); err != nil {
-		t.Fatalf("discarded commit is not reachable from the backup: %v", err)
+	// Commits alone need no working-tree snapshot: the branch at the old HEAD is
+	// the whole backup (no worktree, no extra objects, nothing to clean up but
+	// the branch).
+	if backup.Path != "" || backup.Snapshot != "" {
+		t.Fatalf("a commit-only discard took a snapshot: %+v", backup)
 	}
-	// Remove the /tmp worktree: the commit must survive through the branch.
-	if _, err := gitOutput(remote, "worktree", "remove", "--force", backup.Path); err != nil {
-		t.Fatalf("worktree remove: %v", err)
+	if backup.Commits != 1 {
+		t.Fatalf("backup commits = %d, want 1", backup.Commits)
 	}
-	if _, err := gitOutput(remote, "cat-file", "-e", backup.Snapshot+"^{commit}"); err != nil {
-		t.Fatalf("snapshot vanished with the worktree: %v", err)
+	if got := strings.TrimSpace(gitT(t, remote, "rev-parse", backup.Branch)); got != remoteCommit {
+		t.Fatalf("backup branch = %s, want the discarded commit %s", got, remoteCommit)
 	}
 	_, _ = gitOutput(remote, "branch", "-D", backup.Branch)
 }
@@ -230,7 +232,10 @@ func TestForceDivergedHistories(t *testing.T) {
 	if res.Applied == nil || res.Applied.Backup == nil {
 		t.Fatal("no backup for the diverged force")
 	}
-	_, _ = gitOutput(remote, "worktree", "remove", "--force", res.Applied.Backup.Path)
+	// Nothing was dirty there, so the backup is the branch and nothing else.
+	if res.Applied.Backup.Path != "" || res.Applied.Backup.Snapshot != "" {
+		t.Fatalf("a clean diverged force took a snapshot: %+v", res.Applied.Backup)
+	}
 	_, _ = gitOutput(remote, "branch", "-D", res.Applied.Backup.Branch)
 }
 

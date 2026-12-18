@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -496,6 +497,9 @@ func initBareCache(path, origin string) error {
 	// A freshly initialised bare repository gets a usable HEAD so worktree add
 	// does not complain about an unborn branch.
 	_ = exec.Command("git", append(safeDirArgs(path), "-C", path, "symbolic-ref", "HEAD", "refs/heads/master")...).Run()
+	// The cache is created by the server's user and stays behind for the shared
+	// group: hand it over now, so the first object git writes later is usable.
+	fixCachePerms(path)
 	return nil
 }
 
@@ -589,6 +593,10 @@ func FetchIntoCache(cacheDir, bundlePath string, shallow []string) error {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("gitp2p: fetch bundle into cache: %v: %s", err, strings.TrimSpace(string(out)))
 	}
+	// The fetch just created pack and object directories as the server's user:
+	// without this a group member cannot remove them (and so cannot remove the
+	// cache).
+	fixCachePerms(cacheDir)
 	return nil
 }
 
@@ -632,7 +640,7 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 					res.Branch = converted.Branch
 					recordTarget(cacheDir, req.Target)
 					chownTree(req.Target, req.User)
-					makeGroupWritable(cacheDir)
+					fixCachePerms(cacheDir)
 					return res, nil
 				}
 				// Already a checkout: nothing to do, the caller continues with a
@@ -656,7 +664,7 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 				res.Branch = ""
 			}
 			chownTree(req.Target, req.User)
-			makeGroupWritable(cacheDir)
+			fixCachePerms(cacheDir)
 			return res, nil
 		}
 	}
@@ -671,7 +679,7 @@ func EnsureWorktree(cacheDir string, req InitRequest) (InitResult, error) {
 	chownTree(req.Target, req.User)
 	// The object store is shared: without group write, only root can add objects,
 	// so a user's own `git fetch` into the checkout fails there too.
-	makeGroupWritable(cacheDir)
+	fixCachePerms(cacheDir)
 	return res, nil
 }
 
@@ -888,8 +896,23 @@ func worktreeAdminDir(dir string) string {
 // makeGroupWritable grants the group write access to the cache, so every member
 // of the shared group (the /work/repos contract) can add objects and worktree
 // bookkeeping. Best effort: a cache that refuses is not a reason to fail a sync.
-func makeGroupWritable(root string) {
+// fixCachePerms makes a cache usable by the whole shared group.
+//
+// The server runs as root, so everything git writes into a cache — objects,
+// reflogs, new ref directories — is root-owned; a group member then cannot even
+// remove the cache, because removing needs write on the directory holding each
+// entry. This hands the tree to the cache's group and gives it group write, with
+// the setgid bit on directories so what git creates later inherits the group.
+//
+// Entries that already satisfy that are left untouched: on a cache with hundreds
+// of thousands of objects the walk is the cost, so it must not chmod — and bump
+// ctimes — over what it does not have to.
+func fixCachePerms(root string) {
 	if root == "" {
+		return
+	}
+	gid := sharedCacheGid(root)
+	if gid < 0 {
 		return
 	}
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
@@ -900,15 +923,48 @@ func makeGroupWritable(root string) {
 		if statErr != nil {
 			return nil
 		}
-		mode := info.Mode().Perm()
-		if d.IsDir() {
-			// Keep setgid so objects created later inherit the shared group.
-			_ = os.Chmod(p, mode|0o2770)
+		if info.Mode()&os.ModeSymlink != 0 {
 			return nil
 		}
-		_ = os.Chmod(p, mode|0o660)
+		mode := info.Mode().Perm()
+		want := mode | 0o660
+		if d.IsDir() {
+			// Keep setgid so objects created later inherit the shared group.
+			want = mode | 0o2770
+		}
+		if want != mode {
+			_ = os.Chmod(p, want)
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Gid) != gid {
+			_ = os.Lchown(p, -1, gid)
+		}
 		return nil
 	})
+}
+
+// sharedCacheGid is the group the cache tree belongs to: its own when that is a
+// real group, otherwise the shared root's (a cache git just created may still be
+// root:root). -1 means neither could be read.
+func sharedCacheGid(root string) int {
+	if gid := pathGid(root); gid > 0 {
+		return gid
+	}
+	if gid := pathGid(filepath.Dir(root)); gid >= 0 {
+		return gid
+	}
+	return -1
+}
+
+func pathGid(path string) int {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return -1
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return -1
+	}
+	return int(st.Gid)
 }
 
 // isCheckout reports whether dir is a git checkout (worktree or clone).
