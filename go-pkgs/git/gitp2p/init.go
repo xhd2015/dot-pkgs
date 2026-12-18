@@ -926,14 +926,20 @@ func fixCachePerms(root string) {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil
 		}
-		mode := info.Mode().Perm()
-		want := mode | 0o660
+		perm := info.Mode().Perm()
+		var fm os.FileMode
+		needChmod := false
 		if d.IsDir() {
-			// Keep setgid so objects created later inherit the shared group.
-			want = mode | 0o2770
+			// The setgid bit is os.ModeSetgid in a FileMode, not 0o2000: keeping it
+			// is what makes objects git creates later inherit the shared group.
+			fm = perm | 0o770 | os.ModeSetgid
+			needChmod = perm&0o070 != 0o070 || info.Mode()&os.ModeSetgid == 0
+		} else {
+			fm = perm | 0o660
+			needChmod = perm&0o060 != 0o060
 		}
-		if want != mode {
-			_ = os.Chmod(p, want)
+		if needChmod {
+			_ = os.Chmod(p, fm)
 		}
 		if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Gid) != gid {
 			_ = os.Lchown(p, -1, gid)

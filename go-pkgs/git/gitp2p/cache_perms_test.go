@@ -28,6 +28,9 @@ func assertCacheGroupWritable(t *testing.T, root string) {
 			if perm&0o070 != 0o070 {
 				t.Errorf("%s: dir mode %o, want group rwx", p, perm)
 			}
+			if info.Mode()&os.ModeSetgid == 0 {
+				t.Errorf("%s: dir has no setgid bit (mode %v)", p, info.Mode())
+			}
 			return nil
 		}
 		if perm&0o060 != 0o060 {
