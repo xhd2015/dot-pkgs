@@ -6,7 +6,7 @@ import { registerDrawioShapes } from './shapes'
 import { installDrawioSketch } from './sketch'
 import { decodeLinkStyleValue, normalizeDrawioObjects } from './drawioObjects'
 import { extractMxGraphModel, plainLabelModel } from './drawioXml'
-import type { DrawioFitMode } from './drawioViewport'
+import type { DrawioFitMode, DrawioViewportState } from './drawioViewport'
 import { attachDrawioViewport, type DrawioDiagramHandle } from './drawioViewportController'
 import './DrawioDiagram.css'
 
@@ -36,10 +36,12 @@ export type DrawioDiagramProps = {
   /** A cell carries `link=https://…`: the host decides how to open it. */
   onLink?: (url: string) => void
   onReady?: (ready: boolean) => void
+  /** The interactive viewport changed scale: lets the host show zoom / Fit. */
+  onViewportChange?: (state: DrawioViewportState) => void
 }
 
 export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>(function DrawioDiagram(
-  { xml, fitMode = 'legacy', interactive = false, htmlLabels = true, ariaLabel = 'Drawio 图表', onLink, onReady }, ref,
+  { xml, fitMode = 'legacy', interactive = false, htmlLabels = true, ariaLabel = 'Drawio 图表', onLink, onReady, onViewportChange }, ref,
 ) {
   const host = useRef<HTMLDivElement>(null)
   const controls = useRef<DrawioDiagramHandle | null>(null)
@@ -108,7 +110,7 @@ export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>
           el.style.minWidth = `${Math.ceil(bounds.width / scale + 24)}px`
           graph.getPlugin<FitPlugin>('fit')?.fitCenter({ margin: 12 })
         } else {
-          viewport = attachDrawioViewport(graph, el, fitMode, interactive)
+          viewport = attachDrawioViewport(graph, el, fitMode, interactive, onViewportChange)
           controls.current = viewport
         }
         onReady?.(true)
@@ -143,7 +145,7 @@ export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>
       setError(err instanceof Error ? err.message : String(err))
     }
     return cleanup
-  }, [xml, fitMode, interactive, htmlLabels, onLink, onReady])
+  }, [xml, fitMode, interactive, htmlLabels, onLink, onReady, onViewportChange])
   return (
     <div className="dpd-drawio-shell" data-fit={fitMode}>
       {error ? <div className="dpd-drawio-error" role="alert">{error}</div> : null}

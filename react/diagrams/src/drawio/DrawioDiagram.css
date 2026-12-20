@@ -55,12 +55,18 @@
 }
 
 .dpd-drawio.is-interactive {
-  touch-action: none;
-  cursor: grab;
+  /* At the fitted scale the page still scrolls with one finger; the viewport
+     only takes over the gesture once the reader has zoomed in. */
+  touch-action: pan-y;
   user-select: none;
   -webkit-user-select: none;
 }
 
-.dpd-drawio.is-dragging {
+.dpd-drawio.is-interactive.is-zoomed {
+  touch-action: none;
+  cursor: grab;
+}
+
+.dpd-drawio.is-interactive.is-zoomed.is-dragging {
   cursor: grabbing;
 }
