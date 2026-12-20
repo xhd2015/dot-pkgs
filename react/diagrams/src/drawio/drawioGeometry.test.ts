@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { clampDrawioPan, fillDrawioHeight, fitDrawio, zoomDrawio } from './drawioViewport'
+import { clampDrawioPan, fillDrawioHeight, fitDrawio, zoomDrawio } from './drawioGeometry'
 
 function near(actual: number, expected: number) {
   assert.ok(Math.abs(actual - expected) < 0.000001, `${actual} != ${expected}`)

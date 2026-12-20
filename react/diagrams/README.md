@@ -7,8 +7,34 @@ prebuilt ESM.
 ```ts
 import { SequenceDiagram } from '@xhd2015/dot-pkgs-react-diagrams/sequence'
 import { ProcessDiagram } from '@xhd2015/dot-pkgs-react-diagrams/process'
-import { DrawioDiagram } from '@xhd2015/dot-pkgs-react-diagrams/drawio'
+import { DrawioDiagram, DrawioViewport } from '@xhd2015/dot-pkgs-react-diagrams/drawio'
 ```
+
+## draw.io preview
+
+`DrawioDiagram` draws a file at a scale you choose: `fitMode="width"` grows with
+the drawing (inline previews in a scrolling page), `fitMode="contain"` fills a
+bounded pane.
+
+`DrawioViewport` is the pane-filling, interactive version: it renders
+`DrawioDiagram` with `fitMode="contain"` and `interactive`, and owns the Fit
+pill. A pinch zooms about the fingers, a drag pans once zoomed, a double-tap /
+double-click toggles fit ↔ fill height, and Fit returns to the fitted scale.
+
+```tsx
+<div style={{ height: 480 }}>
+  <DrawioViewport xml={xml} htmlLabels={false} />
+</div>
+```
+
+The host gives `.dpd-drawio-viewport` a bounded height (a fixed-height parent or
+a `flex: 1` slot in a flex column); the viewport fills it. The Fit pill's
+colours can be overridden through `--dpd-drawio-fit-bg`, `--dpd-drawio-fit-ink`,
+`--dpd-drawio-fit-zoom-ink`, `--dpd-drawio-fit-border` and
+`--dpd-drawio-fit-shadow` on a `className` passed to the viewport.
+`onViewportChange` reports `{ scale, fitScale, zoom, zoomed }` when the zoom
+changes (panning does not re-fire it), and the ref exposes `fit()`, `zoomIn()`
+and `zoomOut()`.
 
 ## Labels
 

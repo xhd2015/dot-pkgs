@@ -1,5 +1,7 @@
 export { DrawioDiagram } from './DrawioDiagram'
 export type { DrawioDiagramProps } from './DrawioDiagram'
-export type { DrawioFitMode, DrawioViewportState } from './drawioViewport'
+export { DrawioViewport } from './DrawioViewport'
+export type { DrawioViewportProps, DrawioViewportHandle } from './DrawioViewport'
+export type { DrawioFitMode, DrawioViewportState } from './drawioGeometry'
 export type { DrawioDiagramHandle } from './drawioViewportController'
 export { extractMxGraphModel, inflateDrawioPayload } from './drawioXml'

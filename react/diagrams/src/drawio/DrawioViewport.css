@@ -1,0 +1,53 @@
+.dpd-drawio-viewport {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.dpd-drawio-viewport > .dpd-drawio-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+}
+
+.dpd-drawio-fit {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--dpd-drawio-fit-border, rgba(0, 0, 0, 0.16));
+  border-radius: 999px;
+  background: var(--dpd-drawio-fit-bg, rgba(255, 255, 255, 0.94));
+  color: var(--dpd-drawio-fit-ink, #5b6472);
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  box-shadow: var(--dpd-drawio-fit-shadow, 0 2px 8px rgba(0, 0, 0, 0.14));
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* A 44px hit target around the 30px pill, so a thumb can hit Fit without the
+   pill covering the drawing. */
+.dpd-drawio-fit::before {
+  content: '';
+  position: absolute;
+  inset: -7px;
+  border-radius: 999px;
+}
+
+.dpd-drawio-fit .dpd-drawio-zoom {
+  color: var(--dpd-drawio-fit-zoom-ink, #1b2430);
+  font-weight: 650;
+}

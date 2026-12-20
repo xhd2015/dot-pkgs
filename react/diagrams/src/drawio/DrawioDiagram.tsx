@@ -6,7 +6,7 @@ import { registerDrawioShapes } from './shapes'
 import { installDrawioSketch } from './sketch'
 import { decodeLinkStyleValue, normalizeDrawioObjects } from './drawioObjects'
 import { extractMxGraphModel, plainLabelModel } from './drawioXml'
-import type { DrawioFitMode, DrawioViewportState } from './drawioViewport'
+import type { DrawioFitMode, DrawioViewportState } from './drawioGeometry'
 import { attachDrawioViewport, type DrawioDiagramHandle } from './drawioViewportController'
 import './DrawioDiagram.css'
 
@@ -45,7 +45,12 @@ export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>
 ) {
   const host = useRef<HTMLDivElement>(null)
   const controls = useRef<DrawioDiagramHandle | null>(null)
+  const viewportChange = useRef(onViewportChange)
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    viewportChange.current = onViewportChange
+  }, [onViewportChange])
 
   useImperativeHandle(ref, () => ({
     fit: () => controls.current?.fit(),
@@ -110,7 +115,7 @@ export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>
           el.style.minWidth = `${Math.ceil(bounds.width / scale + 24)}px`
           graph.getPlugin<FitPlugin>('fit')?.fitCenter({ margin: 12 })
         } else {
-          viewport = attachDrawioViewport(graph, el, fitMode, interactive, onViewportChange)
+          viewport = attachDrawioViewport(graph, el, fitMode, interactive, (state) => viewportChange.current?.(state))
           controls.current = viewport
         }
         onReady?.(true)
@@ -145,7 +150,7 @@ export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>
       setError(err instanceof Error ? err.message : String(err))
     }
     return cleanup
-  }, [xml, fitMode, interactive, htmlLabels, onLink, onReady, onViewportChange])
+  }, [xml, fitMode, interactive, htmlLabels, onLink, onReady])
   return (
     <div className="dpd-drawio-shell" data-fit={fitMode}>
       {error ? <div className="dpd-drawio-error" role="alert">{error}</div> : null}

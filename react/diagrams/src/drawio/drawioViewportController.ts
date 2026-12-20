@@ -7,7 +7,7 @@ import {
   type DrawioBounds,
   type DrawioTransform,
   type DrawioViewportState,
-} from './drawioViewport'
+} from './drawioGeometry'
 
 export type DrawioDiagramHandle = {
   fit: () => void
