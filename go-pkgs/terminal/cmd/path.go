@@ -63,7 +63,7 @@ func cmdPathLikeQuery(q string) bool {
 // then returns the page's source order. Path completion is a separate mode.
 func (e *Engine) suggestRanked(ctx context.Context, scope models.Scope, cwd, q string, cd bool, tab string) ([]models.CatalogItem, int) {
 	if cwd == "" {
-		cwd = e.effectiveCwdOrEmpty(ctx, scope)
+		cwd = e.scopeCwd(ctx, scope, "")
 	}
 	if items, scanned, ok := pathSuggestions(cwd, q, cd); ok {
 		return items, scanned

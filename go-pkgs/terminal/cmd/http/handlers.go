@@ -174,7 +174,7 @@ func (h *handler) cwd(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		view, err := h.engine.Cwd(r.Context(), target)
+		view, err := h.engine.Cwd(r.Context(), target, r.URL.Query().Get("cwd"))
 		if err != nil {
 			writeEngineError(w, err)
 			return

@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +17,10 @@ func cwdPath(dir string) string {
 	return filepath.Join(dir, "cwd.json")
 }
 
-func expandDir(raw, base string) (string, error) {
+// normalizeDir resolves a directory without asking whether it exists:
+// environment variables and a leading tilde are expanded, and a relative path
+// resolves against base (or the process's own directory when base is empty).
+func normalizeDir(raw, base string) (string, error) {
 	path := strings.TrimSpace(raw)
 	if path == "" {
 		return "", errors.New("directory is required")
@@ -41,9 +45,24 @@ func expandDir(raw, base string) (string, error) {
 	if !filepath.IsAbs(abs) {
 		return "", errors.New("directory must be absolute")
 	}
-	info, err := os.Stat(abs)
-	if err != nil || !info.IsDir() {
-		return "", errors.New("directory is unavailable")
+	return abs, nil
+}
+
+func dirExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+// expandDir resolves a directory the Cmd API writes to: the result must be an
+// existing directory. The refusal names the path — "directory is unavailable"
+// alone left the reader guessing which directory the request meant.
+func expandDir(raw, base string) (string, error) {
+	abs, err := normalizeDir(raw, base)
+	if err != nil {
+		return "", err
+	}
+	if !dirExists(abs) {
+		return "", fmt.Errorf("directory is unavailable: %s", abs)
 	}
 	return abs, nil
 }
@@ -95,74 +114,64 @@ func rememberCwd(recent []string, cwd string) []string {
 	return out
 }
 
-// scopeCwd is the directory a Cmd read applies to: the tab's frozen cwd when
-// the request carries one, else the scope's effective selection.
+// scopeCwd is the directory a Cmd request addresses: the tab's pinned path when
+// the request carries one, else the scope's own selection. It never substitutes
+// a working directory for a pinned path that has gone — the reader is shown the
+// path the request uses (CwdView.Available says whether it still exists), so it
+// must be the path itself that is reported.
 func (e *Engine) scopeCwd(ctx context.Context, scope models.Scope, raw string) string {
 	if path := strings.TrimSpace(raw); path != "" {
-		if cwd, err := expandDir(path, ""); err == nil {
+		if cwd, err := normalizeDir(path, ""); err == nil {
 			return cwd
 		}
 	}
-	return e.effectiveCwdOrEmpty(ctx, scope)
+	cwd, err := e.scopeSelection(ctx, scope)
+	if err != nil {
+		return ""
+	}
+	return cwd
 }
 
+// scopeSelection is the directory this scope chose: a dir-keyed tab's own
+// selection (else the directory it was opened in), or a session's remembered
+// directory (else its workspace). It reports what was chosen even when that
+// path has since gone, and it never rewrites the choice.
+func (e *Engine) scopeSelection(ctx context.Context, scope models.Scope) (string, error) {
+	dir, err := e.scopeDir(scope)
+	if err != nil {
+		return "", err
+	}
+	if state := readCwdState(dir); state.Cwd != "" {
+		return state.Cwd, nil
+	}
+	if scope.FixedDir != "" {
+		return scope.FixedDir, nil
+	}
+	return e.workspaceFor(ctx, scope)
+}
+
+// cwdViewOf is the chip's answer: the directory itself (what every request will
+// use), whether it is still there, and the remembered directories that are.
 func cwdViewOf(cwd string, recent []string) models.CwdView {
 	items := make([]models.CwdItem, 0, len(recent))
 	seen := map[string]bool{}
 	for _, path := range recent {
-		if path == "" || seen[path] {
+		if path == "" || seen[path] || !dirExists(path) {
 			continue
 		}
 		seen[path] = true
 		items = append(items, models.CwdItem{Path: path, Display: pathfmt.TildeHome(path)})
 	}
-	return models.CwdView{Cwd: cwd, Display: pathfmt.TildeHome(cwd), Recent: items}
-}
-
-func (e *Engine) effectiveCwd(ctx context.Context, scope models.Scope) (string, error) {
-	dir, err := e.scopeDir(scope)
-	if err != nil {
-		return "", err
+	return models.CwdView{
+		Cwd:       cwd,
+		Display:   pathfmt.TildeHome(cwd),
+		Available: dirExists(cwd),
+		Recent:    items,
 	}
-	state := readCwdState(dir)
-	// A dir-keyed tab keeps its own selection, keyed by the directory it was
-	// opened in. The directory is the fallback, not the ceiling.
-	if scope.FixedDir != "" {
-		if state.Cwd != "" {
-			if info, err := os.Stat(state.Cwd); err == nil && info.IsDir() {
-				return state.Cwd, nil
-			}
-		}
-		return scope.FixedDir, nil
-	}
-	if state.Cwd != "" {
-		if info, err := os.Stat(state.Cwd); err == nil && info.IsDir() {
-			return state.Cwd, nil
-		}
-	}
-	workspace, err := e.workspaceFor(ctx, scope)
-	if err != nil {
-		return "", err
-	}
-	state.Cwd = workspace
-	state.Recent = rememberCwd(state.Recent, workspace)
-	_ = writeCwdState(dir, state)
-	return workspace, nil
-}
-
-func (e *Engine) effectiveCwdOrEmpty(ctx context.Context, scope models.Scope) string {
-	cwd, err := e.effectiveCwd(ctx, scope)
-	if err != nil {
-		if scope.FixedDir != "" {
-			return scope.FixedDir
-		}
-		return e.workspaceOrEmpty(ctx, scope)
-	}
-	return cwd
 }
 
 func (e *Engine) setCwd(ctx context.Context, scope models.Scope, raw string) (models.CwdView, error) {
-	base, _ := e.effectiveCwd(ctx, scope)
+	base, _ := e.scopeSelection(ctx, scope)
 	cwd, err := expandDir(raw, base)
 	if err != nil {
 		return models.CwdView{}, err
@@ -177,5 +186,26 @@ func (e *Engine) setCwd(ctx context.Context, scope models.Scope, raw string) (mo
 	if err := writeCwdState(dir, state); err != nil {
 		return models.CwdView{}, err
 	}
-	return cwdViewOf(cwd, state.Recent), nil
+	return e.cwdViewFor(ctx, scope, cwd, state), nil
+}
+
+// scopeBaseDir is the directory the scope belongs to: a dir-keyed tab's
+// directory, or a session's workspace. It is offered beside the remembered
+// directories so a reader can always get back to where the tab started, even
+// though a read never writes that choice down.
+func (e *Engine) scopeBaseDir(ctx context.Context, scope models.Scope) string {
+	if scope.FixedDir != "" {
+		return scope.FixedDir
+	}
+	return e.workspaceOrEmpty(ctx, scope)
+}
+
+// cwdViewFor builds the chip's answer with the current directory, the scope's
+// base directory and the remembered directories that still exist.
+func (e *Engine) cwdViewFor(ctx context.Context, scope models.Scope, cwd string, state models.CwdState) models.CwdView {
+	recent := rememberCwd(state.Recent, cwd)
+	if base := e.scopeBaseDir(ctx, scope); base != "" {
+		recent = rememberCwd(recent, base)
+	}
+	return cwdViewOf(cwd, recent)
 }

@@ -209,7 +209,7 @@ func TestEngineTabsCatalogSuggestAndClear(t *testing.T) {
 func TestEngineCwdAndDirectoryScope(t *testing.T) {
 	e, _, workspace := testEngine(t, nil, nil)
 	target := models.Target{SessionID: 1}
-	view, err := e.Cwd(context.Background(), target)
+	view, err := e.Cwd(context.Background(), target, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestEngineCwdAndDirectoryScope(t *testing.T) {
 	if _, err := e.SetCwd(context.Background(), target, "sub", false, ""); err != nil {
 		t.Fatal(err)
 	}
-	view, err = e.Cwd(context.Background(), target)
+	view, err = e.Cwd(context.Background(), target, "")
 	if err != nil || view.Cwd != sub {
 		t.Fatalf("cwd after cd = %q %v", view.Cwd, err)
 	}

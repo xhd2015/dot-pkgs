@@ -421,10 +421,16 @@ func (e *Engine) Start(ctx context.Context, target models.Target, command, cwd, 
 		}
 		workspace = expanded
 	} else {
-		workspace, err = e.effectiveCwd(ctx, scope)
+		selected, err := e.scopeSelection(ctx, scope)
 		if err != nil {
 			return models.RunMeta{}, conflict(err.Error())
 		}
+		// No substitution: a remembered directory that has gone is reported,
+		// not replaced by the workspace.
+		if !dirExists(selected) {
+			return models.RunMeta{}, conflict("directory is unavailable: " + selected)
+		}
+		workspace = selected
 	}
 	run, err := e.startCmdRun(scope, workspace, command, normalizeTab(tab))
 	if err != nil {
@@ -525,7 +531,7 @@ func (e *Engine) Commands(ctx context.Context, target models.Target, cwd, tab st
 	var cwdView *models.CwdView
 	if cwdPath != "" {
 		state := readCwdState(dir)
-		view := cwdViewOf(cwdPath, rememberCwd(state.Recent, cwdPath))
+		view := e.cwdViewFor(ctx, scope, cwdPath, state)
 		cwdView = &view
 	}
 	return models.Catalog{
@@ -579,22 +585,24 @@ func (e *Engine) Clear(ctx context.Context, target models.Target, tab string) (m
 	}, nil
 }
 
-// Cwd returns the effective working directory and recent directories.
-func (e *Engine) Cwd(ctx context.Context, target models.Target) (models.CwdView, error) {
+// Cwd returns the working directory a Cmd tab addresses and its recent
+// directories. cwd is the tab's pinned path, when the caller has one; the
+// answer names that path even if it has gone, with Available saying so.
+func (e *Engine) Cwd(ctx context.Context, target models.Target, cwd string) (models.CwdView, error) {
 	scope, err := e.resolveTarget(ctx, target)
 	if err != nil {
 		return models.CwdView{}, err
 	}
-	cwd, err := e.effectiveCwd(ctx, scope)
-	if err != nil {
-		return models.CwdView{}, conflict(err.Error())
+	selected := e.scopeCwd(ctx, scope, cwd)
+	if selected == "" {
+		return models.CwdView{}, conflict("directory is required")
 	}
 	dir, err := e.scopeDir(scope)
 	if err != nil {
 		return models.CwdView{}, internalErr(err.Error())
 	}
 	state := readCwdState(dir)
-	return cwdViewOf(cwd, rememberCwd(state.Recent, cwd)), nil
+	return e.cwdViewFor(ctx, scope, selected, state), nil
 }
 
 // SetCwd moves the effective cwd, honoring a tab's frozen base and cd --main.
@@ -610,12 +618,25 @@ func (e *Engine) SetCwd(ctx context.Context, target models.Target, path string, 
 		return models.CwdView{}, internalErr(err.Error())
 	}
 	if main {
-		base, err := expandDir(cwdBase, "")
-		if err != nil {
-			base, err = e.effectiveCwd(ctx, scope)
+		// `cd --main` resolves the main checkout of where this request is. A
+		// base that has gone has no repository to find: say so, rather than
+		// moving the tab to a directory the reader never chose.
+		base := strings.TrimSpace(cwdBase)
+		if base != "" {
+			expanded, err := expandDir(base, "")
 			if err != nil {
 				return models.CwdView{}, badRequest(err.Error())
 			}
+			base = expanded
+		} else {
+			selected, err := e.scopeSelection(ctx, scope)
+			if err != nil {
+				return models.CwdView{}, badRequest(err.Error())
+			}
+			if !dirExists(selected) {
+				return models.CwdView{}, badRequest("directory is unavailable: " + selected)
+			}
+			base = selected
 		}
 		mainPath, err := cmdMainCheckoutFor(base)
 		if err != nil {
@@ -629,10 +650,12 @@ func (e *Engine) SetCwd(ctx context.Context, target models.Target, path string, 
 				return models.CwdView{}, internalErr(err.Error())
 			}
 		}
-		return cwdViewOf(mainPath, rememberCwd(state.Recent, mainPath)), nil
+		return e.cwdViewFor(ctx, scope, mainPath, state), nil
 	}
 	if strings.TrimSpace(cwdBase) != "" {
-		base, err := expandDir(cwdBase, "")
+		// The pinned base only has to resolve, not to exist: an absolute path
+		// the reader picked from the missing chip is still a valid move.
+		base, err := normalizeDir(cwdBase, "")
 		if err != nil {
 			return models.CwdView{}, badRequest(err.Error())
 		}
@@ -651,7 +674,7 @@ func (e *Engine) SetCwd(ctx context.Context, target models.Target, path string, 
 				return models.CwdView{}, internalErr(err.Error())
 			}
 		}
-		return cwdViewOf(tabCwd, rememberCwd(state.Recent, tabCwd)), nil
+		return e.cwdViewFor(ctx, scope, tabCwd, state), nil
 	}
 	view, err := e.setCwd(ctx, scope, path)
 	if err != nil {

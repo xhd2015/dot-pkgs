@@ -97,10 +97,16 @@ type CwdItem struct {
 }
 
 // CwdView is the cwd chip and its recent directories.
+//
+// Available is whether the directory exists right now. The Cmd API never
+// substitutes another directory for a chosen one that has gone: Cwd is the
+// directory the request uses, and this flag is how the reader learns it cannot
+// be used.
 type CwdView struct {
-	Cwd     string    `json:"cwd"`
-	Display string    `json:"display"`
-	Recent  []CwdItem `json:"recent"`
+	Cwd       string    `json:"cwd"`
+	Display   string    `json:"display"`
+	Available bool      `json:"available"`
+	Recent    []CwdItem `json:"recent"`
 }
 
 // CwdState is the persisted cwd.json shape.
