@@ -1,0 +1,814 @@
+.dotcmd {
+    --dotcmd-surface: light-dark(#ffffff, #141414);
+    --dotcmd-sunken: light-dark(#fafafa, #1f1f1f);
+    --dotcmd-border: light-dark(#f0f0f0, #303030);
+    --dotcmd-border-strong: light-dark(#d9d9d9, #424242);
+    --dotcmd-ink: light-dark(rgba(0, 0, 0, 0.88), rgba(255, 255, 255, 0.85));
+    --dotcmd-ink-2: light-dark(rgba(0, 0, 0, 0.45), rgba(255, 255, 255, 0.45));
+    --dotcmd-ink-3: light-dark(rgba(0, 0, 0, 0.25), rgba(255, 255, 255, 0.25));
+    --dotcmd-accent: light-dark(#1677ff, #1668dc);
+    --dotcmd-hover: light-dark(#f5f5f5, #1f1f1f);
+    --dotcmd-status-error: light-dark(#cf1322, #ff7875);
+    --dotcmd-success-bg: light-dark(#f6ffed, #162312);
+    --dotcmd-r-sm: 8px;
+    --dotcmd-r-md: 10px;
+    --dotcmd-fs-11: 11px;
+    --dotcmd-fs-12: 12px;
+    --dotcmd-fs-13: 13px;
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+    background: var(--dotcmd-surface);
+    color: light-dark(rgba(0, 0, 0, 0.88), rgba(255, 255, 255, 0.85));
+}
+
+.dotcmd[hidden] {
+    display: none;
+}
+
+.dotcmd-stream {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    touch-action: auto;
+    padding: 8px 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.dotcmd-stream-head {
+    position: sticky;
+    top: -8px;
+    z-index: 1;
+    display: flex;
+    justify-content: flex-end;
+    margin: -8px -6px 0 0;
+    background: var(--dotcmd-surface);
+}
+
+.dotcmd-run {
+    border: 1px solid light-dark(#eceff3, #2a313b);
+    border-radius: var(--dotcmd-r-md);
+    background: light-dark(#fbfcfe, #19212c);
+    overflow: visible;
+    min-width: 0;
+}
+
+.dotcmd-runhead {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    column-gap: 8px;
+    row-gap: 6px;
+    align-items: start;
+    width: 100%;
+    padding: 8px 8px 8px 10px;
+    cursor: pointer;
+    min-width: 0;
+    box-sizing: border-box;
+}
+
+.dotcmd-runmain {
+    grid-column: 2;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+}
+
+.dotcmd-runn {
+    flex: none;
+    position: relative;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 2px solid currentColor;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    font: 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: light-dark(#657486, #9aa6b2);
+}
+
+.dotcmd-runn.is-exited {
+    color: light-dark(#389e0d, #73d13d);
+}
+
+.dotcmd-runn.is-failed,
+.dotcmd-runn.is-abandoned,
+.dotcmd-runn.is-stopped {
+    color: light-dark(#cf1322, #ff7875);
+}
+
+.dotcmd-runn.is-running {
+    color: light-dark(#1677ff, #4096ff);
+    border-color: transparent;
+}
+
+.dotcmd-runn.is-running::before {
+    content: '';
+    position: absolute;
+    inset: -2px;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    border-top-color: currentColor;
+    animation: dotcmd-spin 0.8s linear infinite;
+}
+
+@keyframes dotcmd-spin {
+    to { transform: rotate(360deg); }
+}
+
+.dotcmd-runcopy {
+    grid-column: 3;
+    grid-row: 1;
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+}
+
+.dotcmd-runmeta {
+    grid-column: 2 / -1;
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.dotcmd-runacts {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.dotcmd-run.is-open .dotcmd-runmeta {
+    justify-content: space-between;
+}
+
+.dotcmd-chev {
+    flex: none;
+    color: light-dark(#9aa4b0, #6c7885);
+}
+
+.dotcmd-prompt {
+    flex: none;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: var(--dotcmd-fs-13);
+    opacity: 0.55;
+}
+
+.dotcmd-runcmd {
+    flex: 1;
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: var(--dotcmd-fs-13);
+}
+
+.dotcmd-runlog {
+    padding: 0 10px 10px;
+    min-width: 0;
+}
+
+.dotcmd-runinput {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--dotcmd-border);
+    min-width: 0;
+}
+
+.dotcmd-runinput-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+}
+
+.dotcmd-runinput-prompt {
+    flex: none;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: var(--dotcmd-fs-13);
+    line-height: 1;
+    color: var(--dotcmd-accent);
+}
+
+.dotcmd-runinput-box {
+    position: relative;
+    display: flex;
+    flex: 1;
+    min-width: 0;
+}
+
+.dotcmd-runinput-field {
+    flex: 1;
+    min-width: 0;
+    width: 100%;
+    height: 36px;
+    padding: 0 34px 0 8px;
+    border: 1px solid var(--dotcmd-border-strong);
+    border-radius: var(--dotcmd-r-sm);
+    background: var(--dotcmd-surface);
+    color: var(--dotcmd-ink);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 16px;
+    outline: none;
+}
+
+.dotcmd-runinput-field:focus {
+    border-color: var(--dotcmd-accent);
+}
+
+.dotcmd-runinput-bar .dotcmd-runinput-eye {
+    position: absolute;
+    right: 3px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 30px;
+    height: 30px;
+    min-width: 0;
+    padding: 0;
+    color: var(--dotcmd-ink-2);
+}
+
+.dotcmd-runinput-bar .dotcmd-runinput-eye.is-on {
+    color: var(--dotcmd-accent);
+}
+
+.dotcmd-runinput-key {
+    flex: none;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.dotcmd-runinput-error {
+    margin: 6px 2px 0;
+    font-size: var(--dotcmd-fs-12);
+    color: var(--dotcmd-status-error);
+    overflow-wrap: anywhere;
+}
+
+.dotcmd-terminalbtn.is-on {
+    color: var(--dotcmd-accent);
+}
+
+/* Terminal mode: one run's live pty, full pane, above the transcript and the
+   composer. The frame is the same positioned box TerminalView fills in the
+   Terminal tab, so the xterm surface and its key picker are shared. */
+.dotcmd-terminalmode {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    background: var(--dotcmd-surface);
+}
+
+.dotcmd-terminalmode-head {
+    flex: none;
+    border-bottom: 1px solid var(--dotcmd-border);
+    background: var(--dotcmd-surface);
+}
+
+.dotcmd-terminalmode-head .dotcmd-runhead {
+    cursor: default;
+}
+
+.dotcmd-terminalmode-head .dotcmd-runmeta {
+    justify-content: space-between;
+}
+
+.dotcmd-backlog {
+    color: var(--dotcmd-accent);
+    font-size: var(--dotcmd-fs-13);
+}
+
+.dotcmd-terminalmode-frame {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    background: #000;
+}
+
+.dotcmd-empty {
+    padding: 28px 12px;
+    text-align: center;
+    font-size: var(--dotcmd-fs-13);
+    color: light-dark(rgba(0, 0, 0, 0.45), rgba(255, 255, 255, 0.45));
+}
+
+.dotcmd-composer {
+    flex: none;
+    position: relative;
+    border-top: 1px solid light-dark(#eceff3, #2a313b);
+    padding: 6px 10px calc(8px + env(safe-area-inset-bottom));
+    background: light-dark(#fff, #14181e);
+}
+
+.dotcmd-cwd {
+    position: relative;
+    margin-bottom: 6px;
+}
+
+.dotcmd-cwd-chip {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    width: 100%;
+    min-height: 28px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: light-dark(#1677ff, #8fb0ff);
+    font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+    text-align: left;
+    cursor: pointer;
+}
+
+.dotcmd-cwd-chip svg {
+    width: 14px;
+    height: 14px;
+    flex: none;
+}
+
+.dotcmd-cwd-chip span:nth-child(2) {
+    flex: 1;
+    min-width: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.dotcmd-cwd-path {
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+}
+
+.dotcmd-cwd-path textarea {
+    flex: 1;
+    min-width: 0;
+    font-size: 16px;
+    line-height: 22px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.dotcmd-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.dotcmd-bar .dotcmd-field {
+    flex: 1;
+    min-width: 0;
+}
+
+.dotcmd-cwd-menu {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 100%;
+    z-index: 2;
+    max-height: 240px;
+    overflow: auto;
+    padding: 8px;
+    border: 1px solid light-dark(#eceff3, #2a313b);
+    border-radius: var(--dotcmd-r-md);
+    background: light-dark(#fff, #19212c);
+    box-shadow: 0 -8px 24px light-dark(#00000014, #00000066);
+}
+
+.dotcmd-cwd-menu input {
+    font-size: 16px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.dotcmd-cwd-row {
+    display: block;
+    width: 100%;
+    min-height: 40px;
+    padding: 10px 8px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+    text-align: left;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    cursor: pointer;
+}
+
+.dotcmd-cwd-row.is-on {
+    color: light-dark(#1677ff, #8fb0ff);
+}
+
+/* The child directories of whatever is typed: the same completion the scope
+   picker and the new-session field offer, drawn here above the composer. A row
+   continues the path; Enter on the field commits it. */
+.dotcmd-cwd-sug {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    margin: 2px 0 4px;
+    padding: 3px;
+    border: 1px solid light-dark(#eceff3, #2a313b);
+    border-radius: var(--dotcmd-r-sm);
+    background: light-dark(#fafafa, #1f1f1f);
+}
+
+.dotcmd-cwd-sug-row {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    width: 100%;
+    min-height: 40px;
+    padding: 5px 7px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.dotcmd-cwd-sug-row:hover { background: var(--dotcmd-hover); }
+
+.dotcmd-cwd-sug-name {
+    font: 600 12.5px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+    overflow-wrap: anywhere;
+}
+
+.dotcmd-cwd-sug-name b { color: light-dark(#1677ff, #8fb0ff); font-weight: 700; }
+
+.dotcmd-cwd-sug-path {
+    font: 10.5px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--dotcmd-ink-3);
+    overflow-wrap: anywhere;
+}
+
+.dotcmd-suggest {
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: 100%;
+    max-height: 220px;
+    overflow: auto;
+    border: 1px solid light-dark(#eceff3, #2a313b);
+    border-bottom: 0;
+    border-radius: var(--dotcmd-r-md) var(--dotcmd-r-md) 0 0;
+    background: light-dark(#fff, #19212c);
+    box-shadow: 0 -8px 24px light-dark(#00000014, #00000066);
+}
+
+.dotcmd-suggest-count {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 5px 10px;
+    font: 11px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--dotcmd-ink-3);
+    background: light-dark(#fff, #19212c);
+    border-bottom: 1px solid light-dark(#eceff3, #2a313b);
+}
+
+.dotcmd-suggest-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    width: 100%;
+    min-height: 44px;
+    padding: 8px 10px;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.dotcmd-suggest-row.is-picked,
+.dotcmd-suggest-row:hover {
+    background: light-dark(#f2f5f9, #1d2733);
+}
+
+.dotcmd-suggest-row.is-dir {
+    background: var(--dotcmd-success-bg);
+}
+
+.dotcmd-suggest-row.is-dir.is-picked,
+.dotcmd-suggest-row.is-dir:hover {
+    background: light-dark(#d9f7be, #274916);
+}
+
+.dotcmd-suggest-row.is-file {
+    background: light-dark(#fff7e6, #2b2111);
+}
+
+.dotcmd-suggest-row.is-file.is-picked,
+.dotcmd-suggest-row.is-file:hover {
+    background: light-dark(#ffe7ba, #594214);
+}
+
+.dotcmd-suggest-ico {
+    flex: none;
+    margin-top: 2px;
+    color: light-dark(#389e0d, #73d13d);
+}
+
+.dotcmd-suggest-row.is-file .dotcmd-suggest-ico {
+    color: light-dark(#d48806, #d89614);
+}
+
+.dotcmd-suggest-row.is-dir .dotcmd-suggest-cmd,
+.dotcmd-suggest-row.is-file .dotcmd-suggest-cmd {
+    font-family: inherit;
+}
+
+.dotcmd-suggest-cmd {
+    flex: 1;
+    min-width: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: var(--dotcmd-fs-12);
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+.dotcmd-suggest-cmd em {
+    font-style: normal;
+    font-weight: 700;
+    color: light-dark(#1677ff, #4096ff);
+}
+
+.dotcmd-suggest-meta {
+    flex: none;
+    font-size: var(--dotcmd-fs-11);
+    color: light-dark(rgba(0, 0, 0, 0.45), rgba(255, 255, 255, 0.45));
+}
+
+.dotcmd-field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 8px 4px 10px;
+    min-height: 32px;
+    height: auto;
+    border: 1px solid var(--dotcmd-border-strong);
+    border-radius: var(--dotcmd-r-md);
+    background: var(--dotcmd-sunken);
+}
+
+/* The prompt glyph and the eye share one fixed cell, so the swap costs no width:
+   the text and its band never move. */
+.dotcmd-field .dotcmd-slot {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 16px;
+    height: 22px;
+}
+
+.dotcmd-slot > * {
+    grid-area: 1 / 1;
+}
+
+.dotcmd-field .dotcmd-prompt {
+    font-size: 16px;
+    line-height: 22px;
+}
+
+/* The swap rides on the field's state class. `hidden` is an HTMLElement
+   property, so assigning it to an <svg> is a silent no-op and the eye would keep
+   painting on top of `$`. */
+.dotcmd-slot > .dotcmd-eye {
+    display: none;
+}
+
+.dotcmd-field.is-view .dotcmd-slot > .dotcmd-eye {
+    display: block;
+}
+
+.dotcmd-field.is-view .dotcmd-slot > .dotcmd-prompt {
+    display: none;
+}
+
+.dotcmd-eye {
+    color: light-dark(#1677ff, #4096ff);
+    font-size: 15px;
+}
+
+/* A flex row, not a block: the textarea is inline-block, so a block parent adds
+   a descender line box under it and the field grows 10px taller than the field
+   it wraps. The band hangs off the top of this box, level with the first line. */
+.dotcmd-entry {
+    position: relative;
+    display: flex;
+    flex: 1;
+    min-width: 0;
+}
+
+/* The band paints *behind* the glyphs: the textarea keeps its caret, selection
+   and IME, and only gives up its background. Its `ch` must resolve in the
+   field's mono font, so the band restates it. */
+.dotcmd-tok {
+    position: absolute;
+    top: 0;
+    z-index: 0;
+    width: calc(4ch + 4px);
+    height: 22px;
+    border-radius: 4px;
+    font: 16px/22px ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: light-dark(#e6f4ff, #111a2c);
+    box-shadow: inset 0 0 0 1px light-dark(#91caff, #15325b);
+    pointer-events: none;
+}
+
+.dotcmd-field:focus-within {
+    border-color: light-dark(#1677ff, #4096ff);
+}
+
+/* Resting hint that the field holds a view line; focus keeps its stronger blue. */
+.dotcmd-field.is-view:not(:focus-within) {
+    border-color: light-dark(#91caff, #15325b);
+}
+
+.dotcmd-field > :not(.dotcmd-slot):not(button):not(.ant-btn) {
+    flex: 1;
+    min-width: 0;
+}
+
+.dotcmd-entry > .ant-input,
+.dotcmd-entry > textarea {
+    position: relative;
+    z-index: 1;
+    background: transparent;
+}
+
+.dotcmd-hint {
+    margin: 6px 2px 0;
+    font-size: var(--dotcmd-fs-12);
+    color: var(--dotcmd-ink-2);
+    overflow-wrap: anywhere;
+}
+
+/* The warning names the command itself, so it is set in the field's own face. */
+.dotcmd-hint.is-warn {
+    color: light-dark(#cf1322, #ff7875);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.dotcmd-field .ant-input,
+.dotcmd-field textarea {
+    flex: 1;
+    min-width: 0;
+    width: 100%;
+    min-height: 22px;
+    height: 22px;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    outline: none;
+    box-shadow: none;
+    background: transparent;
+    font-size: 16px;
+    line-height: 22px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    resize: none;
+}
+
+.dotcmd-notice {
+    display: block;
+    padding: 0 4px 8px;
+    font-size: var(--dotcmd-fs-12);
+}
+.dotcmd-notice.is-danger { color: var(--dotcmd-status-error); }
+.dotcmd-clear-confirm {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border: 1px solid var(--dotcmd-border-strong);
+    border-radius: var(--dotcmd-r-sm);
+    background: var(--dotcmd-surface);
+    font-size: var(--dotcmd-fs-12);
+}
+.dotcmd-terminal-frame {
+    position: absolute;
+    inset: 0;
+    background: #000;
+}
+
+.dotcmd-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    min-height: 24px;
+    font-size: var(--dotcmd-fs-13);
+    color: light-dark(rgba(0, 0, 0, 0.65), rgba(255, 255, 255, 0.65));
+}
+
+.dotcmd-wrap input {
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    flex: none;
+}
+
+@media (max-width: 640px) {
+    .dotcmd-stream {
+        padding: 8px 8px 10px;
+    }
+}
+
+/* Package-owned native controls (no antd dependency). */
+.dotcmd-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 4px 8px;
+    border: 1px solid transparent;
+    border-radius: var(--dotcmd-r-sm, 8px);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: var(--dotcmd-fs-13, 13px);
+    cursor: pointer;
+}
+.dotcmd-btn svg { width: 15px; height: 15px; flex: none; }
+.dotcmd-btn-text { color: var(--dotcmd-ink-2, rgba(0,0,0,.45)); }
+.dotcmd-btn-text:hover { background: var(--dotcmd-hover, light-dark(#f5f5f5, #1f1f1f)); color: var(--dotcmd-ink, rgba(0,0,0,.88)); }
+.dotcmd-btn-primary { border-color: var(--dotcmd-accent, #1677ff); background: var(--dotcmd-accent, #1677ff); color: #fff; padding-inline: 10px; }
+.dotcmd-btn-primary:disabled { opacity: .45; }
+.dotcmd-btn.is-danger { color: var(--dotcmd-status-error, #cf1322); }
+.dotcmd-btn.is-loading { opacity: .65; }
+.dotcmd-btn:disabled { cursor: default; opacity: .45; }
+.dotcmd-icon-btn { padding: 4px; }
+.dotcmd-btn-label { white-space: nowrap; }
+.dotcmd-spinner {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    margin-right: 4px;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: dotcmd-spin .8s linear infinite;
+}
+@keyframes dotcmd-spin { to { transform: rotate(360deg); } }
+
+.dotcmd-log-box {
+    position: relative;
+    padding: 6px 10px;
+    background: #1e1e1e;
+    color: #d4d4d4;
+    color-scheme: dark;
+    border-radius: 6px;
+    max-height: 200px;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+    overflow: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.5;
+}
+.dotcmd-log-tail {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    padding: 4px 8px;
+    border: 1px solid var(--dotcmd-border-strong, light-dark(#d9d9d9, #424242));
+    border-radius: var(--dotcmd-r-sm, 8px);
+    background: var(--dotcmd-surface, #fff);
+    color: inherit;
+    font-size: 11px;
+    cursor: pointer;
+}
+.dotcmd-log-error {
+    display: block;
+    margin-top: 4px;
+    color: var(--dotcmd-status-error, #cf1322);
+    font-size: var(--dotcmd-fs-12, 12px);
+    overflow-wrap: anywhere;
+}

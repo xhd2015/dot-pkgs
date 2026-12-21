@@ -1,0 +1,58 @@
+/* Desktop: 11px pre. Touch: read-only textarea so iOS selection handles move. */
+.dotcmd-log-text {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    user-select: text;
+    -webkit-user-select: text;
+    touch-action: auto;
+}
+.dotcmd-log-text.is-nowrap {
+    white-space: pre;
+    overflow-wrap: normal;
+    word-break: normal;
+}
+.dotcmd-log-text.is-touch {
+    display: none;
+    width: 100%;
+    box-sizing: border-box;
+    outline: none;
+    resize: none;
+    overflow: hidden;
+}
+.dotcmd-log-text.is-touch.is-nowrap { overflow: auto; }
+@media (hover: none) and (pointer: coarse) {
+    pre.dotcmd-log-text { display: none; }
+    .dotcmd-log-text.is-touch { display: block; }
+}
+.dotcmd-log-text .is-bold { font-weight: 700; }
+.dotcmd-log-text .fg-black { color: #6a6a6a; }
+.dotcmd-log-text .fg-red { color: #f44747; }
+.dotcmd-log-text .fg-green { color: #3dd68c; }
+.dotcmd-log-text .fg-yellow { color: #e2c08d; }
+.dotcmd-log-text .fg-blue { color: #569cd6; }
+.dotcmd-log-text .fg-magenta { color: #c586c0; }
+.dotcmd-log-text .fg-cyan { color: #4fc1ff; }
+.dotcmd-log-text .fg-white { color: #d4d4d4; }
+.dotcmd-log-text .fg-bright-black { color: #808080; }
+.dotcmd-log-text .fg-bright-red { color: #ff6b6b; }
+.dotcmd-log-text .fg-bright-green { color: #6ae4a8; }
+.dotcmd-log-text .fg-bright-yellow { color: #f0d48a; }
+.dotcmd-log-text .fg-bright-blue { color: #7eb6e8; }
+.dotcmd-log-text .fg-bright-magenta { color: #d7a0d2; }
+.dotcmd-log-text .fg-bright-cyan { color: #7ad4ff; }
+.dotcmd-log-text .fg-bright-white { color: #dfdfdf; }
+
+.dotcmd-log-live {
+    opacity: 0.75;
+    font-size: var(--dotcmd-fs-11, 11px);
+    line-height: 1.5;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}

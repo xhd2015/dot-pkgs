@@ -12,6 +12,8 @@ A standalone shared repository for holding shared packages across different lang
 - `react/diagrams/` — Sequence, process, and draw.io renderers (`@xhd2015/dot-pkgs-react-diagrams`)
 - `react/agent-chat/` — Presentational agent chat (`@xhd2015/dot-pkgs-react-agent-chat`)
 - `react/terminal/` — xterm view with fit sizing and the websocket PTY protocol (`@xhd2015/dot-pkgs-react-terminal`)
+- `react/cmd/` — Cmd tab panel, composer, run cards, terminal mode and HTTP
+  client (`@xhd2015/dot-pkgs-react-cmd`)
 
 Install the source-only package from a GitHub tag. The root `package.json`
 re-exports diagrams and terminal; bun/npm do not honor `#path:` subdirectory
