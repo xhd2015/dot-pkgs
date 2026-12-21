@@ -71,3 +71,26 @@ test('a gap triggers a reconnect with the last applied cursor', async () => {
     assert.equal(FakeSource.opened.length, 2);
     assert.match(FakeSource.opened[1].url, /cursors=/);
 });
+
+test('a new tab snapshot is encoded from the codec state', () => {
+    FakeSource.opened = [];
+    const stateSpec = {
+        name: 'c',
+        fromSnapshot: (doc: unknown) => ({ n: (doc as { n: number }).n }),
+        applyPatch: (state: { n: number }, p: { add: number }) => ({ n: state.n + p.add }),
+        toSnapshot: (state: { n: number }) => ({ n: state.n }),
+    };
+    const hub = createSharedEventsHub({ specs: [stateSpec as any], openSource: (url) => new FakeSource(url) });
+    const a = port();
+    const b = port();
+    hub.attach(a);
+    a.receive({ type: 'watch', baseUrl: '/api/events', channels: ['c'] });
+    const src = FakeSource.opened[0];
+    src.emit('c', { v: 1, kind: 'snapshot', channel: 'c', streamId: 's1', rev: 1, doc: { n: 2 } });
+    src.emit('c', { v: 1, kind: 'patch', channel: 'c', streamId: 's1', base: 1, rev: 2, patch: { add: 3 } });
+    hub.attach(b);
+    b.receive({ type: 'watch', baseUrl: '/api/events', channels: ['c'] });
+    const frame = b.sent.find((m) => m.type === 'frame');
+    assert.deepEqual(frame.frame.doc, { n: 5 });
+    assert.equal(frame.frame.kind, 'snapshot');
+});

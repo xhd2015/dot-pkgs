@@ -43,3 +43,17 @@ test('a new streamId snapshot resets the state', () => {
     assert.equal(second.state.offset, 10);
     assert.deepEqual(second.state.doc, { n: 9 });
 });
+
+test('a state codec converts snapshots, applies semantic patches and re-encodes snapshots', () => {
+    const spec = {
+        name: 'c',
+        fromSnapshot: (doc: unknown) => ({ n: (doc as { n: number }).n }),
+        applyPatch: (state: { n: number }, p: { add: number }) => ({ n: state.n + p.add }),
+        toSnapshot: (state: { n: number }) => ({ n: state.n }),
+    };
+    let r = applyFrame(initialChannelState<{ n: number }, { add: number }>(), snapshot, spec);
+    assert.deepEqual(r.state.doc, { n: 1 });
+    r = applyFrame(r.state, { v: 1, kind: 'patch', streamId: 's1', base: 1, rev: 2, patch: { add: 4 } }, spec);
+    assert.deepEqual(r.state.doc, { n: 5 });
+    assert.deepEqual(spec.toSnapshot!(r.state.doc!), { n: 5 });
+});

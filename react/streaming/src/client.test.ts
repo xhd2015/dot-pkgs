@@ -64,3 +64,20 @@ test('registry resync drops the cursor so the next frame is a snapshot', () => {
     assert.doesNotMatch(FakeSource.opened[1].url, /cursors=/);
     client.close();
 });
+
+test('onEvent delivers the applied patch and state, not only the full document', () => {
+    FakeSource.opened = [];
+    const client = createDirectStreamClient({
+        baseUrl: '/api/events',
+        specs: [spec],
+        EventSourceImpl: FakeSource as unknown as typeof EventSource,
+    });
+    const events: unknown[] = [];
+    client.onEvent((channel, event) => events.push({ channel, kind: event.kind, state: event.state.doc, patch: event.frame.patch }));
+    client.setWatch(['c']);
+    FakeSource.opened[0].emit('c', { v: 1, kind: 'snapshot', channel: 'c', streamId: 's1', rev: 1, doc: { n: 1 } });
+    FakeSource.opened[0].emit('c', { v: 1, kind: 'patch', channel: 'c', streamId: 's1', base: 1, rev: 2, patch: { n: 2 } });
+    assert.deepEqual(events[0], { channel: 'c', kind: 'snapshot', state: { n: 1 }, patch: undefined });
+    assert.deepEqual(events[1], { channel: 'c', kind: 'patch', state: { n: 3 }, patch: { n: 2 } });
+    client.close();
+});
