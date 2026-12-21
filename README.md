@@ -5,6 +5,9 @@ A standalone shared repository for holding shared packages across different lang
 ## Structure
 
 - `go-pkgs/` — Shared Go packages
+  - `go-pkgs/terminal/cmd/` — Cmd (phone-friendly command tab) backend engine,
+    with `types/` (enums and constants), `models/` (models and DTOs), and
+    `http/` (HTTP/WebSocket adapter, package `cmdhttp`)
 - `react/` — Shared React helpers (route prefix, API client)
 - `react/diagrams/` — Sequence, process, and draw.io renderers (`@xhd2015/dot-pkgs-react-diagrams`)
 - `react/agent-chat/` — Presentational agent chat (`@xhd2015/dot-pkgs-react-agent-chat`)
