@@ -21,6 +21,7 @@ class FakeSource {
 
 const spec = { name: 'c', applyPatch: (doc: { n: number }, p: { n: number }) => ({ n: doc.n + p.n }) };
 
+
 test('direct client uses cursor on reconnect and resets on snapshot', async () => {
     FakeSource.opened = [];
     const client = createDirectStreamClient({

@@ -1,12 +1,8 @@
 import { appendEventsQuery, parseFrame, type Cursor, type Frame } from './protocol.ts';
-import { applyFrame, initialChannelState, type ChannelState } from './reducer.ts';
-
-export type ChannelSpec = {
-    name: string;
-    applyPatch: (doc: any, patch: any) => any;
-};
+import { applyFrame, initialChannelState, type ChannelSpec, type ChannelState, type StreamEvent, type ApplyPatch } from './reducer.ts';
 
 export type DocumentListener = (channel: string, doc: unknown, state: ChannelState) => void;
+export type EventListener = (channel: string, event: StreamEvent) => void;
 export type ErrorListener = (error?: unknown) => void;
 
 export type DirectStreamOptions = {
@@ -20,6 +16,7 @@ export type DirectStreamOptions = {
 export type StreamClient = {
     setWatch: (channels: string[], extraQuery?: Record<string, string>) => void;
     onDocument: (listener: DocumentListener) => () => void;
+    onEvent: (listener: EventListener) => () => void;
     onError: (listener: ErrorListener) => () => void;
     getState: (channel: string) => ChannelState | undefined;
     resync: (channel?: string) => void;
@@ -35,6 +32,7 @@ export function createDirectStreamClient(options: DirectStreamOptions): StreamCl
     const states = new Map<string, ChannelState>();
     for (const spec of options.specs) states.set(spec.name, initialChannelState());
     const docListeners = new Set<DocumentListener>();
+    const eventListeners = new Set<EventListener>();
     const errorListeners = new Set<ErrorListener>();
     let activeChannels: string[] = [];
     let extraQuery: Record<string, string> = { ...(options.extraQuery ?? {}) };
@@ -74,6 +72,10 @@ export function createDirectStreamClient(options: DirectStreamOptions): StreamCl
         for (const listener of [...errorListeners]) listener(error);
     }
 
+    function notifyEvent(channel: string, event: StreamEvent) {
+        for (const listener of [...eventListeners]) listener(channel, event);
+    }
+
     function closeSource() {
         if (source) {
             source.close();
@@ -110,7 +112,7 @@ export function createDirectStreamClient(options: DirectStreamOptions): StreamCl
             return;
         }
         const current = states.get(channel) ?? initialChannelState();
-        const result = applyFrame(current, frame, spec.applyPatch);
+        const result = applyFrame(current, frame, spec);
         if (result.needsResync) {
             states.set(channel, result.state);
             reconnectNow();
@@ -118,6 +120,7 @@ export function createDirectStreamClient(options: DirectStreamOptions): StreamCl
         }
         if (!result.applied) return;
         states.set(channel, result.state);
+        notifyEvent(channel, { kind: frame.kind, frame, state: result.state });
         if (frame.kind === 'snapshot' || frame.kind === 'patch') {
             notifyDocument(channel, result.state);
         }
@@ -165,6 +168,10 @@ export function createDirectStreamClient(options: DirectStreamOptions): StreamCl
             docListeners.add(listener);
             return () => { docListeners.delete(listener); };
         },
+        onEvent(listener) {
+            eventListeners.add(listener);
+            return () => { eventListeners.delete(listener); };
+        },
         onError(listener) {
             errorListeners.add(listener);
             return () => { errorListeners.delete(listener); };
@@ -188,6 +195,7 @@ export function createDirectStreamClient(options: DirectStreamOptions): StreamCl
             }
             closeSource();
             docListeners.clear();
+            eventListeners.clear();
             errorListeners.clear();
         },
     };

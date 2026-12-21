@@ -1,9 +1,6 @@
-import { type ChannelState } from './reducer.js';
-export type ChannelSpec = {
-    name: string;
-    applyPatch: (doc: any, patch: any) => any;
-};
+import { type ChannelSpec, type ChannelState, type StreamEvent } from './reducer.js';
 export type DocumentListener = (channel: string, doc: unknown, state: ChannelState) => void;
+export type EventListener = (channel: string, event: StreamEvent) => void;
 export type ErrorListener = (error?: unknown) => void;
 export type DirectStreamOptions = {
     baseUrl: string;
@@ -15,6 +12,7 @@ export type DirectStreamOptions = {
 export type StreamClient = {
     setWatch: (channels: string[], extraQuery?: Record<string, string>) => void;
     onDocument: (listener: DocumentListener) => () => void;
+    onEvent: (listener: EventListener) => () => void;
     onError: (listener: ErrorListener) => () => void;
     getState: (channel: string) => ChannelState | undefined;
     resync: (channel?: string) => void;

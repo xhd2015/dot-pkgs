@@ -2,39 +2,53 @@ import type { Frame } from './protocol.ts';
 
 export type ChannelStatus = 'idle' | 'syncing' | 'live' | 'resyncing';
 
-export type ChannelState<TDoc = unknown, TPatch = unknown> = {
+export type ChannelState<TState = unknown, TPatch = unknown> = {
     streamId: string | null;
     offset: number;
-    doc: TDoc | null;
+    doc: TState | null;
     status: ChannelStatus;
 };
 
-export type ApplyPatch<TDoc, TPatch> = (doc: TDoc, patch: TPatch) => TDoc;
+export type ApplyPatch<TState, TPatch> = (state: TState, patch: TPatch) => TState;
 
-export type FrameResult<TDoc, TPatch> = {
-    state: ChannelState<TDoc, TPatch>;
+export type ChannelSpec<TState = any, TPatch = any> = {
+    name: string;
+    fromSnapshot?: (doc: unknown) => TState;
+    applyPatch: ApplyPatch<TState, TPatch>;
+    toSnapshot?: (state: TState) => unknown;
+};
+
+export type StreamEvent<TState = any, TPatch = any> = {
+    kind: 'snapshot' | 'patch' | 'sync';
+    frame: Frame;
+    state: ChannelState<TState, TPatch>;
+};
+
+export type FrameResult<TState, TPatch> = {
+    state: ChannelState<TState, TPatch>;
     applied: boolean;
     needsResync: boolean;
 };
 
-export function initialChannelState<TDoc = unknown, TPatch = unknown>(): ChannelState<TDoc, TPatch> {
+export function initialChannelState<TState = unknown, TPatch = unknown>(): ChannelState<TState, TPatch> {
     return { streamId: null, offset: 0, doc: null, status: 'idle' };
 }
 
-export function applyFrame<TDoc, TPatch>(
-    state: ChannelState<TDoc, TPatch>,
+export function applyFrame<TState, TPatch>(
+    state: ChannelState<TState, TPatch>,
     frame: Frame,
-    applyPatch: ApplyPatch<TDoc, TPatch>,
-): FrameResult<TDoc, TPatch> {
+    spec: ChannelSpec<TState, TPatch>,
+): FrameResult<TState, TPatch> {
     if (frame.kind === 'snapshot') {
         if (frame.doc === undefined || frame.streamId == null || frame.streamId === '') {
             return { state: { ...state, status: 'resyncing' }, applied: false, needsResync: true };
         }
+        const value = spec.fromSnapshot ? spec.fromSnapshot(frame.doc) : frame.doc as TState;
         return {
             state: {
                 streamId: frame.streamId,
                 offset: frame.rev,
-                doc: frame.doc as TDoc,
+                doc: value,
                 status: 'live',
             },
             applied: true,
@@ -62,7 +76,7 @@ export function applyFrame<TDoc, TPatch>(
     ) {
         return { state: { ...state, status: 'resyncing' }, applied: false, needsResync: true };
     }
-    const doc = applyPatch(state.doc, frame.patch as TPatch);
+    const doc = spec.applyPatch(state.doc, frame.patch as TPatch);
     return {
         state: {
             streamId: state.streamId,
