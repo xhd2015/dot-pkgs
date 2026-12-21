@@ -18,8 +18,9 @@ export type Frame = {
 };
 
 function base64UrlEncode(text: string): string {
-    if (typeof Buffer !== 'undefined') {
-        return Buffer.from(text, 'utf8').toString('base64url');
+    const nodeBuffer = (globalThis as { Buffer?: { from: (input: string, encoding: string) => { toString: (encoding: string) => string } } }).Buffer;
+    if (nodeBuffer) {
+        return nodeBuffer.from(text, 'utf8').toString('base64url');
     }
     const bytes = new TextEncoder().encode(text);
     let binary = '';
@@ -28,8 +29,9 @@ function base64UrlEncode(text: string): string {
 }
 
 function base64UrlDecode(text: string): string {
-    if (typeof Buffer !== 'undefined') {
-        return Buffer.from(text, 'base64url').toString('utf8');
+    const nodeBuffer = (globalThis as { Buffer?: { from: (input: string, encoding: string) => { toString: (encoding: string) => string } } }).Buffer;
+    if (nodeBuffer) {
+        return nodeBuffer.from(text, 'base64url').toString('utf8');
     }
     const padded = text.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((text.length + 3) % 4);
     const binary = atob(padded);
