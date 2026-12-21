@@ -49,8 +49,9 @@ export function createSharedEventsHub(options) {
                 port.postMessage(message);
         }
     }
-    function applyPatchFor(channel) {
-        return options.applyPatch[channel] ?? ((doc) => doc);
+    const specByName = new Map(options.specs.map((spec) => [spec.name, spec]));
+    function specFor(channel) {
+        return specByName.get(channel) ?? { name: channel, applyPatch: (state) => state };
     }
     function closeConnection(baseUrl, keepStates = false) {
         const existing = connections.get(baseUrl);
@@ -149,7 +150,7 @@ export function createSharedEventsHub(options) {
             return;
         }
         const state = conn.states.get(channel) ?? initialChannelState();
-        const result = applyFrame(state, frame, applyPatchFor(channel));
+        const result = applyFrame(state, frame, specFor(channel));
         if (result.needsResync) {
             conn.states.set(channel, result.state);
             conn.source?.close();
@@ -172,6 +173,8 @@ export function createSharedEventsHub(options) {
             const state = conn.states.get(channel);
             if (state?.doc == null || state.streamId == null)
                 continue;
+            const spec = specFor(channel);
+            const doc = spec.toSnapshot ? spec.toSnapshot(state.doc) : state.doc;
             port.postMessage({
                 type: 'frame',
                 channel,
@@ -182,7 +185,7 @@ export function createSharedEventsHub(options) {
                     streamId: state.streamId,
                     rev: state.offset,
                     reason: 'worker',
-                    doc: state.doc,
+                    doc,
                 },
             });
         }
@@ -258,6 +261,8 @@ export function createSharedEventsHub(options) {
                 const conn = connections.get(client.baseUrl);
                 const state = conn?.states.get(channel);
                 if (conn && state?.doc != null && state.streamId != null) {
+                    const spec = specFor(channel);
+                    const doc = spec.toSnapshot ? spec.toSnapshot(state.doc) : state.doc;
                     port.postMessage({
                         type: 'frame',
                         channel,
@@ -268,7 +273,7 @@ export function createSharedEventsHub(options) {
                             streamId: state.streamId,
                             rev: state.offset,
                             reason: 'worker',
-                            doc: state.doc,
+                            doc,
                         },
                     });
                 }

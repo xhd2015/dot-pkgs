@@ -1,16 +1,17 @@
 export function initialChannelState() {
     return { streamId: null, offset: 0, doc: null, status: 'idle' };
 }
-export function applyFrame(state, frame, applyPatch) {
+export function applyFrame(state, frame, spec) {
     if (frame.kind === 'snapshot') {
         if (frame.doc === undefined || frame.streamId == null || frame.streamId === '') {
             return { state: { ...state, status: 'resyncing' }, applied: false, needsResync: true };
         }
+        const value = spec.fromSnapshot ? spec.fromSnapshot(frame.doc) : frame.doc;
         return {
             state: {
                 streamId: frame.streamId,
                 offset: frame.rev,
-                doc: frame.doc,
+                doc: value,
                 status: 'live',
             },
             applied: true,
@@ -36,7 +37,7 @@ export function applyFrame(state, frame, applyPatch) {
         frame.patch === undefined) {
         return { state: { ...state, status: 'resyncing' }, applied: false, needsResync: true };
     }
-    const doc = applyPatch(state.doc, frame.patch);
+    const doc = spec.applyPatch(state.doc, frame.patch);
     return {
         state: {
             streamId: state.streamId,

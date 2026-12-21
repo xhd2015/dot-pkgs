@@ -1,5 +1,5 @@
 import { appendEventsQuery, parseFrame, type Frame } from './protocol.ts';
-import { applyFrame, initialChannelState, type ChannelState } from './reducer.ts';
+import { applyFrame, initialChannelState, type ChannelSpec, type ChannelState } from './reducer.ts';
 
 export type WorkerClientMessage =
     | { type: 'watch'; baseUrl: string; channels: string[]; extraQuery?: Record<string, string> }
@@ -22,7 +22,7 @@ export type EventsSourceHandle = {
 };
 
 export type SharedHubOptions = {
-    applyPatch: Record<string, (doc: any, patch: any) => any>;
+    specs: ChannelSpec[];
     openSource: (url: string) => EventsSourceHandle;
     mergeExtraQuery?: (queries: Record<string, string>[]) => Record<string, string>;
     reconnectDelayMs?: number;
@@ -99,8 +99,9 @@ export function createSharedEventsHub(options: SharedHubOptions): SharedEventsHu
         }
     }
 
-    function applyPatchFor(channel: string): (doc: any, patch: any) => any {
-        return options.applyPatch[channel] ?? ((doc) => doc);
+    const specByName = new Map(options.specs.map((spec) => [spec.name, spec]));
+    function specFor(channel: string): ChannelSpec {
+        return specByName.get(channel) ?? { name: channel, applyPatch: (state: any) => state };
     }
 
     function closeConnection(baseUrl: string, keepStates = false) {
@@ -190,7 +191,7 @@ export function createSharedEventsHub(options: SharedHubOptions): SharedEventsHu
             return;
         }
         const state = conn.states.get(channel) ?? initialChannelState();
-        const result = applyFrame(state, frame, applyPatchFor(channel));
+        const result = applyFrame(state, frame, specFor(channel));
         if (result.needsResync) {
             conn.states.set(channel, result.state);
             conn.source?.close();
@@ -210,6 +211,8 @@ export function createSharedEventsHub(options: SharedHubOptions): SharedEventsHu
         for (const channel of client.channels) {
             const state = conn.states.get(channel);
             if (state?.doc == null || state.streamId == null) continue;
+            const spec = specFor(channel);
+            const doc = spec.toSnapshot ? spec.toSnapshot(state.doc) : state.doc;
             port.postMessage({
                 type: 'frame',
                 channel,
@@ -220,7 +223,7 @@ export function createSharedEventsHub(options: SharedHubOptions): SharedEventsHu
                     streamId: state.streamId,
                     rev: state.offset,
                     reason: 'worker',
-                    doc: state.doc,
+                    doc,
                 } satisfies Frame,
             });
         }
@@ -298,6 +301,8 @@ export function createSharedEventsHub(options: SharedHubOptions): SharedEventsHu
                 const conn = connections.get(client.baseUrl);
                 const state = conn?.states.get(channel);
                 if (conn && state?.doc != null && state.streamId != null) {
+                    const spec = specFor(channel);
+                    const doc = spec.toSnapshot ? spec.toSnapshot(state.doc) : state.doc;
                     port.postMessage({
                         type: 'frame',
                         channel,
@@ -308,7 +313,7 @@ export function createSharedEventsHub(options: SharedHubOptions): SharedEventsHu
                             streamId: state.streamId,
                             rev: state.offset,
                             reason: 'worker',
-                            doc: state.doc,
+                            doc,
                         } satisfies Frame,
                     });
                 } else if (conn) {

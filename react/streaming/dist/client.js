@@ -10,6 +10,7 @@ export function createDirectStreamClient(options) {
     for (const spec of options.specs)
         states.set(spec.name, initialChannelState());
     const docListeners = new Set();
+    const eventListeners = new Set();
     const errorListeners = new Set();
     let activeChannels = [];
     let extraQuery = { ...(options.extraQuery ?? {}) };
@@ -48,6 +49,10 @@ export function createDirectStreamClient(options) {
         for (const listener of [...errorListeners])
             listener(error);
     }
+    function notifyEvent(channel, event) {
+        for (const listener of [...eventListeners])
+            listener(channel, event);
+    }
     function closeSource() {
         if (source) {
             source.close();
@@ -85,7 +90,7 @@ export function createDirectStreamClient(options) {
             return;
         }
         const current = states.get(channel) ?? initialChannelState();
-        const result = applyFrame(current, frame, spec.applyPatch);
+        const result = applyFrame(current, frame, spec);
         if (result.needsResync) {
             states.set(channel, result.state);
             reconnectNow();
@@ -94,6 +99,7 @@ export function createDirectStreamClient(options) {
         if (!result.applied)
             return;
         states.set(channel, result.state);
+        notifyEvent(channel, { kind: frame.kind, frame, state: result.state });
         if (frame.kind === 'snapshot' || frame.kind === 'patch') {
             notifyDocument(channel, result.state);
         }
@@ -145,6 +151,10 @@ export function createDirectStreamClient(options) {
             docListeners.add(listener);
             return () => { docListeners.delete(listener); };
         },
+        onEvent(listener) {
+            eventListeners.add(listener);
+            return () => { eventListeners.delete(listener); };
+        },
         onError(listener) {
             errorListeners.add(listener);
             return () => { errorListeners.delete(listener); };
@@ -170,6 +180,7 @@ export function createDirectStreamClient(options) {
             }
             closeSource();
             docListeners.clear();
+            eventListeners.clear();
             errorListeners.clear();
         },
     };

@@ -1,4 +1,5 @@
 import { type Frame } from './protocol.js';
+import { type ChannelSpec } from './reducer.js';
 export type WorkerClientMessage = {
     type: 'watch';
     baseUrl: string;
@@ -34,7 +35,7 @@ export type EventsSourceHandle = {
     close(): void;
 };
 export type SharedHubOptions = {
-    applyPatch: Record<string, (doc: any, patch: any) => any>;
+    specs: ChannelSpec[];
     openSource: (url: string) => EventsSourceHandle;
     mergeExtraQuery?: (queries: Record<string, string>[]) => Record<string, string>;
     reconnectDelayMs?: number;

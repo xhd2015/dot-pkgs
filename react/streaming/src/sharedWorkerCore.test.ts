@@ -33,7 +33,7 @@ const spec = { c: (doc: { n: number }, p: { n: number }) => ({ n: doc.n + p.n })
 
 test('one connection serves all tabs; a new tab gets a synthetic snapshot', () => {
     FakeSource.opened = [];
-    const hub = createSharedEventsHub({ applyPatch: spec, openSource: (url) => new FakeSource(url) });
+    const hub = createSharedEventsHub({ specs: [{ name: 'c', applyPatch: spec.c }], openSource: (url) => new FakeSource(url) });
     const a = port();
     const b = port();
     hub.attach(a);
@@ -58,7 +58,7 @@ test('one connection serves all tabs; a new tab gets a synthetic snapshot', () =
 
 test('a gap triggers a reconnect with the last applied cursor', async () => {
     FakeSource.opened = [];
-    const hub = createSharedEventsHub({ applyPatch: spec, openSource: (url) => new FakeSource(url), reconnectDelayMs: 5 });
+    const hub = createSharedEventsHub({ specs: [{ name: 'c', applyPatch: spec.c }], openSource: (url) => new FakeSource(url), reconnectDelayMs: 5 });
     const p = port();
     hub.attach(p);
     p.receive({ type: 'watch', baseUrl: '/api/events', channels: ['c'] });
