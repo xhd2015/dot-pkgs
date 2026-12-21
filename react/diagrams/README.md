@@ -36,6 +36,12 @@ colours can be overridden through `--dpd-drawio-fit-bg`, `--dpd-drawio-fit-ink`,
 changes (panning does not re-fire it), and the ref exposes `fit()`, `zoomIn()`
 and `zoomOut()`.
 
+A multi-page `.drawio` file shows a wrapping page strip above the canvas (every
+page is visible without horizontal scrolling, with an `N / total` count). The
+selected page is drawn on its own and starts at the fitted scale; a single-page
+file has no page strip. `DrawioDiagram` takes `pageId` to draw one chosen page;
+`extractDrawioPages(xml)` returns every page (`{ id, name, model }`).
+
 ## Labels
 
 A draw.io label is HTML in the file (`html=1` is draw.io's own default). The

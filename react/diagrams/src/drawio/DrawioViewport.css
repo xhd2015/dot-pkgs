@@ -14,6 +14,73 @@
   height: 100%;
 }
 
+/* Multi-page files: the page strip wraps, so every page is visible without a
+   horizontal swipe; it eats height from the canvas, never covers it. */
+.dpd-drawio-pages {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--dpd-drawio-pages-bg, #fff);
+  border-bottom: 1px solid var(--dpd-drawio-page-line, rgba(0, 0, 0, 0.08));
+}
+
+.dpd-drawio-pages-strip {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.dpd-drawio-page {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: var(--dpd-drawio-page-bg, rgba(0, 0, 0, 0.05));
+  color: var(--dpd-drawio-page-ink, #5b6472);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.dpd-drawio-page:hover {
+  color: var(--dpd-drawio-page-hover-ink, #1b2430);
+}
+
+.dpd-drawio-page.is-on {
+  background: var(--dpd-drawio-page-active-bg, #fff);
+  border-color: var(--dpd-drawio-page-active, #1677ff);
+  color: var(--dpd-drawio-page-active, #1677ff);
+  font-weight: 650;
+}
+
+.dpd-drawio-page:focus-visible {
+  outline: 2px solid var(--dpd-drawio-page-active, #1677ff);
+  outline-offset: -3px;
+}
+
+.dpd-drawio-pages-count {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 2px;
+  color: var(--dpd-drawio-page-ink, #5b6472);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .dpd-drawio-fit {
   position: absolute;
   right: 10px;

@@ -1,7 +1,8 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { DrawioDiagram } from './DrawioDiagram'
 import type { DrawioViewportState } from './drawioGeometry'
 import type { DrawioDiagramHandle } from './drawioViewportController'
+import { extractDrawioPages } from './drawioXml'
 import './DrawioViewport.css'
 
 export type DrawioViewportHandle = {
@@ -39,6 +40,17 @@ export const DrawioViewport = forwardRef<DrawioViewportHandle, DrawioViewportPro
   const diagram = useRef<DrawioDiagramHandle | null>(null)
   const change = useRef(onViewportChange)
   const [viewport, setViewport] = useState<DrawioViewportState | null>(null)
+  const [selectedPageId, setSelectedPageId] = useState<string | null>(null)
+  const pages = useMemo(() => {
+    try {
+      return extractDrawioPages(xml).map((page) => ({ id: page.id, name: page.name }))
+    } catch {
+      return []
+    }
+  }, [xml])
+  const found = pages.findIndex((page) => page.id === selectedPageId)
+  const active = found >= 0 ? found : 0
+  const activePageId = pages[active]?.id
 
   useEffect(() => {
     change.current = onViewportChange
@@ -55,8 +67,50 @@ export const DrawioViewport = forwardRef<DrawioViewportHandle, DrawioViewportPro
     change.current?.(state)
   }
 
+  function selectPage(index: number) {
+    const page = pages[index]
+    if (!page) return
+    if (page.id === activePageId) {
+      diagram.current?.fit()
+      return
+    }
+    setSelectedPageId(page.id)
+    setViewport(null)
+  }
+
+  function onPageKey(event: ReactKeyboardEvent<HTMLButtonElement>, index: number) {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+    event.preventDefault()
+    const next = (index + (event.key === 'ArrowRight' ? 1 : pages.length - 1)) % pages.length
+    const sibling = event.currentTarget.parentElement?.children[next] as HTMLElement | undefined
+    sibling?.focus()
+    selectPage(next)
+  }
+
   return (
     <div className={className ? `dpd-drawio-viewport ${className}` : 'dpd-drawio-viewport'}>
+      {pages.length > 1 ? (
+        <div className="dpd-drawio-pages">
+          <div className="dpd-drawio-pages-strip" role="tablist" aria-label="Pages">
+            {pages.map((page, index) => {
+              const on = index === active
+              return (
+                <button
+                  key={`${page.id}-${index}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={on}
+                  tabIndex={on ? 0 : -1}
+                  className={on ? 'dpd-drawio-page is-on' : 'dpd-drawio-page'}
+                  onClick={() => selectPage(index)}
+                  onKeyDown={(event) => onPageKey(event, index)}
+                >{page.name}</button>
+              )
+            })}
+          </div>
+          <span className="dpd-drawio-pages-count" aria-live="polite">{active + 1} / {pages.length}</span>
+        </div>
+      ) : null}
       <DrawioDiagram
         ref={diagram}
         xml={xml}
@@ -67,6 +121,7 @@ export const DrawioViewport = forwardRef<DrawioViewportHandle, DrawioViewportPro
         onLink={onLink}
         onReady={onReady}
         onViewportChange={handleViewportChange}
+        pageId={activePageId}
       />
       {viewport?.zoomed ? (
         <button

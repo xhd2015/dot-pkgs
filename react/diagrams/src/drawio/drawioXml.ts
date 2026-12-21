@@ -7,13 +7,47 @@ import { inflateSync } from 'fflate'
 const MODEL_OPEN = '<mxGraphModel'
 const MODEL_CLOSE = '</mxGraphModel>'
 
-export function extractMxGraphModel(xml: string): string {
+export type DrawioPage = {
+  id: string
+  name: string
+  model: string
+}
+
+/**
+ * Every page of an mxfile, in file order. A plain `<mxGraphModel>` (or a
+ * single-diagram wrapper) is one page.
+ */
+export function extractDrawioPages(xml: string): DrawioPage[] {
   const trimmed = (xml || '').trim()
   if (!trimmed) throw new Error('empty diagram')
+  const pages: DrawioPage[] = []
+  const diagram = /<diagram\b([^>]*)>([\s\S]*?)<\/diagram>/gi
+  let match: RegExpExecArray | null
+  while ((match = diagram.exec(trimmed))) {
+    const attrs = match[1]
+    const id = decodeEntities(readAttribute(attrs, 'id')) || `page-${pages.length + 1}`
+    const name = decodeEntities(readAttribute(attrs, 'name')) || `Page ${pages.length + 1}`
+    pages.push({ id, name, model: pageModel(match[2].trim()) })
+  }
+  if (pages.length > 0) return pages
+  // A bare <mxGraphModel> (or a single-diagram legacy wrapper) is one page.
   const fromTag = sliceModel(trimmed)
-  if (fromTag) return fromTag
-  const inner = diagramPayload(trimmed)
-  if (!inner) throw new Error('no mxGraphModel in draw.io file')
+  if (fromTag) return [{ id: 'page-1', name: 'Page 1', model: fromTag }]
+  throw new Error('no mxGraphModel in draw.io file')
+}
+
+/** Kept for callers that only want the first page. */
+export function extractMxGraphModel(xml: string): string {
+  return extractDrawioPages(xml)[0].model
+}
+
+function readAttribute(attrs: string, name: string): string {
+  const match = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i').exec(attrs)
+  return match ? (match[1] ?? match[2] ?? '') : ''
+}
+
+function pageModel(inner: string): string {
+  if (!inner) throw new Error('empty diagram page')
   if (inner.startsWith('<')) {
     const nested = sliceModel(inner) || (inner.includes(MODEL_OPEN) ? inner : '')
     if (nested) return nested
@@ -27,14 +61,9 @@ export function extractMxGraphModel(xml: string): string {
 function sliceModel(xml: string): string {
   const start = xml.indexOf(MODEL_OPEN)
   if (start < 0) return ''
-  const end = xml.lastIndexOf(MODEL_CLOSE)
+  const end = xml.indexOf(MODEL_CLOSE, start)
   if (end < start) return ''
   return xml.slice(start, end + MODEL_CLOSE.length)
-}
-
-function diagramPayload(xml: string): string {
-  const match = /<diagram\b[^>]*>([\s\S]*?)<\/diagram>/i.exec(xml)
-  return match ? match[1].trim() : ''
 }
 
 export function inflateDrawioPayload(payload: string): string {

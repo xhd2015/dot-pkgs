@@ -3,7 +3,7 @@
  * Run: bun src/drawio/drawioXml.test.ts
  */
 import { deflateSync } from 'fflate'
-import { extractMxGraphModel, inflateDrawioPayload, plainLabelModel } from './drawioXml'
+import { extractDrawioPages, extractMxGraphModel, inflateDrawioPayload, plainLabelModel } from './drawioXml'
 
 let failed = 0
 
@@ -30,6 +30,36 @@ assert(
   'plain mxfile unwraps',
 )
 assert(!extractMxGraphModel(`<mxfile><diagram>${inner}</diagram></mxfile>`).includes('<mxfile'), 'strips mxfile wrapper')
+
+const pageModel = (label: string) =>
+  `<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="c" value="${label}" vertex="1" parent="1"/></root></mxGraphModel>`
+const pagePacked = (label: string) => btoa(String.fromCharCode(...deflateSync(new TextEncoder().encode(pageModel(label)))))
+
+// Every <diagram> is a page: compressed pages inflate independently, plain
+// pages never bleed into the next page's model.
+const compressedPages = extractDrawioPages(
+  `<mxfile>` +
+    `<diagram id="p1" name="Overview">${pagePacked('PAGE-ONE')}</diagram>` +
+    `<diagram id="p2" name="A &amp; B">${pagePacked('PAGE-TWO')}</diagram>` +
+    `<diagram id="p3">${pagePacked('PAGE-THREE')}</diagram>` +
+  `</mxfile>`,
+)
+assert(compressedPages.length === 3, 'a three-page compressed mxfile yields three pages')
+assert(compressedPages[0].id === 'p1' && compressedPages[0].name === 'Overview', 'page id and name are kept')
+assert(compressedPages[1].name === 'A & B', 'page name entities are decoded')
+assert(compressedPages[2].name === 'Page 3', 'an unnamed page keeps a readable fallback name')
+assert(compressedPages[1].model.includes('PAGE-TWO') && !compressedPages[1].model.includes('PAGE-ONE'), 'each compressed page inflates its own model')
+assert(extractMxGraphModel(`<mxfile><diagram id="only">${pagePacked('FIRST')}</diagram><diagram id="next">${pagePacked('SECOND')}</diagram></mxfile>`).includes('FIRST'), 'extractMxGraphModel stays the first page')
+
+const plainPages = extractDrawioPages(
+  `<mxfile>` +
+    Array.from({ length: 7 }, (_, index) => `<diagram id="d${index + 1}" name="Page-${index + 1}">${pageModel(`PLAIN-${index + 1}`)}</diagram>`).join('') +
+  `</mxfile>`,
+)
+assert(plainPages.length === 7, 'a seven-page plain mxfile yields seven pages')
+assert(plainPages.every((page, index) => page.model.includes(`PLAIN-${index + 1}`) && page.model.includes('<mxGraphModel')), 'every plain page has its own complete model')
+assert(plainPages[3].model.split('<mxGraphModel').length === 2, 'a plain page model does not span into the next page')
+assert(extractDrawioPages(inner).length === 1 && extractDrawioPages(inner)[0].model === inner, 'a bare mxGraphModel is one page')
 
 // Labels as text: markup goes, line breaks stay, no tag can survive.
 const cell = (value: string) => `<mxCell id="a" value="${value}" vertex="1" parent="1"/>`

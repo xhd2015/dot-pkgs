@@ -5,7 +5,7 @@ import { applyDrawioStyles, registerDrawioShapeAliases } from './drawioStyles'
 import { registerDrawioShapes } from './shapes'
 import { installDrawioSketch } from './sketch'
 import { decodeLinkStyleValue, normalizeDrawioObjects } from './drawioObjects'
-import { extractMxGraphModel, plainLabelModel } from './drawioXml'
+import { extractDrawioPages, plainLabelModel } from './drawioXml'
 import type { DrawioFitMode, DrawioViewportState } from './drawioGeometry'
 import { attachDrawioViewport, type DrawioDiagramHandle } from './drawioViewportController'
 import './DrawioDiagram.css'
@@ -38,10 +38,12 @@ export type DrawioDiagramProps = {
   onReady?: (ready: boolean) => void
   /** The interactive viewport changed scale: lets the host show zoom / Fit. */
   onViewportChange?: (state: DrawioViewportState) => void
+  /** Which mxfile page to draw; the first page when omitted or no longer present. */
+  pageId?: string
 }
 
 export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>(function DrawioDiagram(
-  { xml, fitMode = 'legacy', interactive = false, htmlLabels = true, ariaLabel = 'Drawio 图表', onLink, onReady, onViewportChange }, ref,
+  { xml, fitMode = 'legacy', interactive = false, htmlLabels = true, ariaLabel = 'Drawio 图表', onLink, onReady, onViewportChange, pageId }, ref,
 ) {
   const host = useRef<HTMLDivElement>(null)
   const controls = useRef<DrawioDiagramHandle | null>(null)
@@ -83,7 +85,9 @@ export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>
     try {
       // `<object>` wrappers carry the label and the link; fold them into the
       // mxCell before anything reads the model.
-      const model = normalizeDrawioObjects(extractMxGraphModel(trimmed))
+      const pages = extractDrawioPages(trimmed)
+      const page = pageId == null ? pages[0] : pages.find((candidate) => candidate.id === pageId) ?? pages[0]
+      const model = normalizeDrawioObjects(page.model)
       // HTML labels reach the page as innerHTML, so a host that shows files it
       // did not write turns them into text (and keeps their line breaks).
       const modelXml = htmlLabels ? model : plainLabelModel(model)
@@ -150,7 +154,7 @@ export const DrawioDiagram = forwardRef<DrawioDiagramHandle, DrawioDiagramProps>
       setError(err instanceof Error ? err.message : String(err))
     }
     return cleanup
-  }, [xml, fitMode, interactive, htmlLabels, onLink, onReady])
+  }, [xml, fitMode, interactive, htmlLabels, onLink, onReady, pageId])
   return (
     <div className="dpd-drawio-shell" data-fit={fitMode}>
       {error ? <div className="dpd-drawio-error" role="alert">{error}</div> : null}
