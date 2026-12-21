@@ -11,6 +11,7 @@
     "./process": "./react/diagrams/src/process/index.ts",
     "./drawio": "./react/diagrams/src/drawio/index.ts",
     "./terminal": "./react/terminal/src/index.ts",
+    "./streaming": "./react/streaming/src/index.ts",
     "./lifelog": "./react/lifelog/src/index.ts"
   },
   "peerDependencies": {
