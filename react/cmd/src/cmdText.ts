@@ -3,6 +3,8 @@ export type CmdText = {
     cmdClearOk: string;
     cmdClearRuns: string;
     cmdComposerStash: string;
+    cmdCwdMissing: string;
+    cmdCwdChipMissing: string;
     cmdViewHint: string;
     cmdViewNoPath: string;
     cmdViewOpen: string;
@@ -45,6 +47,8 @@ export const defaultCmdText: CmdText = {
     cmdClearOk: 'Clear',
     cmdClearRuns: 'Clear all run records',
     cmdComposerStash: 'Stash to history and clear',
+    cmdCwdMissing: 'Working directory no longer exists: {path}. Choose a directory to continue.',
+    cmdCwdChipMissing: 'Working directory {path} no longer exists',
     cmdViewHint: 'Enter · opens {path} in a Preview tab',
     cmdViewNoPath: 'view: needs a file path',
     cmdViewOpen: 'Open in a Preview tab',

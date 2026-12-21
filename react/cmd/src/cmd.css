@@ -698,6 +698,12 @@
     padding: 0 4px 8px;
     font-size: var(--dotcmd-fs-12);
 }
+/* The directory this tab used has gone: the chip carries the path in the
+   danger colour, because the field below refuses to run in it. */
+.dotcmd-cwd-chip.is-missing {
+    color: var(--dotcmd-status-error, #cf1322);
+}
+
 .dotcmd-notice.is-danger { color: var(--dotcmd-status-error); }
 .dotcmd-clear-confirm {
     display: inline-flex;

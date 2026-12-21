@@ -250,6 +250,15 @@ export function cmdReplaceLastToken(query: string, next: string): string {
 }
 
 /** Simple `cd path` with one argument, so Run can PUT cwd instead of a subshell. */
+/**
+ * True when the tab's directory has gone. The API never substitutes another
+ * directory for it: the chip shows the missing path and the composer refuses to
+ * run there until the reader picks a directory that exists.
+ */
+export function cmdCwdMissing(view: { cwd?: string; available?: boolean } | null | undefined): boolean {
+    return view != null && (view.cwd ?? '') !== '' && view.available === false;
+}
+
 export function cmdCdRunPath(command: string): string | undefined {
     const match = command.trim().match(/^cd(?:\s+(\S+))?$/);
     return match?.[1];

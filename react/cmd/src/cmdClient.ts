@@ -1,3 +1,13 @@
+/** One reader for the cwd view's payloads, so `available` cannot be dropped. */
+function cwdViewOf(data: Partial<CmdCwdView>): CmdCwdView {
+    return {
+        cwd: data.cwd ?? '',
+        display: data.display ?? '',
+        available: data.available !== false,
+        recent: data.recent ?? [],
+    };
+}
+
 export type CmdRunStatus = 'running' | 'exited' | 'stopped' | 'failed' | 'abandoned';
 
 export type CmdRunMeta = {
@@ -47,7 +57,15 @@ export type CmdCatalog = { recent: CmdCatalogItem[]; history: CmdCatalogItem[]; 
 
 export type CmdCwdItem = { path: string; display: string };
 
-export type CmdCwdView = { cwd: string; display: string; recent: CmdCwdItem[] };
+/**
+ * The directory the tab uses and whether it is still there.
+ *
+ * `available` is false when that directory has gone (a worktree removed while
+ * the tab pointed at it). The API never substitutes another directory for it:
+ * the chip shows this path, and the composer refuses to run in it so the reader
+ * picks one that exists.
+ */
+export type CmdCwdView = { cwd: string; display: string; available?: boolean; recent: CmdCwdItem[] };
 
 export type CmdSuggestPage = {
     items: CmdCatalogItem[];
@@ -210,7 +228,7 @@ export function createHttpCmdClient(options: CmdHttpClientOptions = {}): CmdClie
             const res = await doFetch(`${api}/cwd?${refParams(ref).toString()}`, { signal });
             if (!res.ok) await fail(res);
             const data = await res.json() as Partial<CmdCwdView>;
-            return { cwd: data.cwd ?? '', display: data.display ?? '', recent: data.recent ?? [] };
+            return cwdViewOf(data);
         },
         async putCwd(ref, signal) {
             const res = await doFetch(`${api}/cwd?${refParams(ref).toString()}`, {
@@ -221,7 +239,7 @@ export function createHttpCmdClient(options: CmdHttpClientOptions = {}): CmdClie
             });
             if (!res.ok) await fail(res);
             const data = await res.json() as Partial<CmdCwdView>;
-            return { cwd: data.cwd ?? '', display: data.display ?? '', recent: data.recent ?? [] };
+            return cwdViewOf(data);
         },
         async start(ref, signal) {
             const res = await doFetch(`${api}/run`, {

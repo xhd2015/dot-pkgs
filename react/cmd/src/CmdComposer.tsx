@@ -3,7 +3,7 @@ import type { CmdClient, CmdCwdView } from './cmdClient.ts';
 import { CmdButton } from './CmdButton.tsx';
 import { CmdCwd } from './CmdCwd.tsx';
 import { CmdIcon } from './CmdIcon.tsx';
-import { cmdRecentText, type CmdPaletteRow } from './cmdCatalog.ts';
+import { cmdCdMainIntent, cmdCdRunPath, cmdCwdMissing, cmdRecentText, type CmdPaletteRow } from './cmdCatalog.ts';
 import { cmdEscCancels, cmdPickAcceptable, cmdSuggestShown } from './cmdPaletteSearch.ts';
 import { cmdViewTarget } from './cmdView.ts';
 import type { CmdText } from './cmdText.ts';
@@ -39,6 +39,12 @@ export function CmdComposer({ query, picked, rows, starting, total, candidates, 
     const viewPath = view?.arg ?? '';
     const viewOpens = view !== null && viewPath !== '';
     const viewNeedsPath = view !== null && viewPath === '';
+    // The tab's directory has gone: a shell line cannot run in it, and saying so
+    // is the point -- the reader picks a directory that exists. `cd` and `view`
+    // still work, because they are how to leave or what to open.
+    const cwdMissing = cmdCwdMissing(cwd);
+    const leavesDir = cmdCdRunPath(typed) !== undefined || cmdCdMainIntent(typed) || viewOpens;
+    const cwdBlocked = cwdMissing && typed !== '' && !leavesDir;
     const suggestRef = useRef<HTMLDivElement | null>(null);
     const fieldRef = useRef<HTMLTextAreaElement | null>(null);
     const showSuggest = cmdSuggestShown(query, rows.length, dismissed);
@@ -77,6 +83,9 @@ export function CmdComposer({ query, picked, rows, starting, total, candidates, 
             ))}
         </div> : null}
         {startError ? <span className="dotcmd-notice is-danger">{startError}</span> : null}
+        {cwdMissing ? <span className="dotcmd-notice is-danger">
+            {text.cmdCwdMissing.replace('{path}', cwd?.display || cwd?.cwd || '')}
+        </span> : null}
         <CmdCwd view={cwd} client={client} text={text} onSelect={onCwd} />
         <div className="dotcmd-bar">
             <div className={`dotcmd-field${view ? ' is-view' : ''}`}>
@@ -101,7 +110,7 @@ export function CmdComposer({ query, picked, rows, starting, total, candidates, 
                                 event.preventDefault();
                                 if (!typed) return;
                                 onDismiss();
-                                onRun(typed);
+                                if (!cwdBlocked) onRun(typed);
                                 return;
                             }
                             if (event.key === 'Escape' && cmdEscCancels(showSuggest, stale)) {
@@ -144,8 +153,9 @@ export function CmdComposer({ query, picked, rows, starting, total, candidates, 
                 {typed ? <CmdButton variant="text" icon="close-circle" aria-label={text.cmdComposerStash} onClick={onStash} /> : null}
             </div>
             <CmdButton variant="primary" icon={viewOpens ? 'external' : 'play'}
-                disabled={!typed || viewNeedsPath} loading={starting}
-                aria-label={viewOpens ? text.cmdViewOpen : text.run} onClick={() => onRun(typed)} />
+                disabled={!typed || viewNeedsPath || cwdBlocked} loading={starting}
+                aria-label={viewOpens ? text.cmdViewOpen : text.run}
+                onClick={() => { if (!cwdBlocked) onRun(typed); }} />
         </div>
         {viewOpens ? <p className="dotcmd-hint">
             {text.cmdViewHint.replace('{path}', viewPath)}

@@ -10,6 +10,7 @@ import {
 import {
     cmdCdMainIntent,
     cmdCdRunPath,
+    cmdCwdMissing,
     cmdFollowIds,
     cmdIsCdQuery,
     cmdLiveRun,
@@ -334,6 +335,10 @@ export function CmdPanel({ runner, sessionId, internalSessionId, dir, active, ta
                 onOpenFile?.(cmdViewAbsPath(scope, view.arg), scope);
                 return;
             }
+            // The tab's directory has gone: the chip shows that path and a run in
+            // it is refused (the server names the path). Nothing runs until the
+            // reader picks a directory that exists -- `cd` above is that way out.
+            if (cmdCwdMissing(cwd)) return;
             // From here on this is a shell line, so its row exists now: the
             // reader sees it running while the server is still being asked, and
             // the row keeps the same key when the real run id comes back.

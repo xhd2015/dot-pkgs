@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CmdClient, CmdCwdView, CmdDirEntry } from './cmdClient.ts';
 import { CmdButton } from './CmdButton.tsx';
+import { cmdCwdMissing } from './cmdCatalog.ts';
 import { cmdPathComplete, cmdPathEntryMatches, cmdPathFragment, cmdPathListDir } from './cmdPath.ts';
 import type { CmdText } from './cmdText.ts';
 
@@ -11,7 +12,7 @@ import type { CmdText } from './cmdText.ts';
 export function CmdCwd({ view, client, text, onSelect }: {
     view: CmdCwdView | null;
     client: CmdClient;
-    text: Pick<CmdText, 'pathFieldDirs' | 'clearPath' | 'workingDirectory' | 'couldNotChangeDirectory'>;
+    text: Pick<CmdText, 'pathFieldDirs' | 'clearPath' | 'workingDirectory' | 'couldNotChangeDirectory' | 'cmdCwdChipMissing'>;
     onSelect: (path: string) => Promise<void>;
 }) {
     const [open, setOpen] = useState(false);
@@ -21,6 +22,7 @@ export function CmdCwd({ view, client, text, onSelect }: {
     const [entries, setEntries] = useState<CmdDirEntry[]>([]);
     const fieldRef = useRef<HTMLTextAreaElement | null>(null);
     const display = view?.display || view?.cwd || '';
+    const missing = cmdCwdMissing(view);
 
     useEffect(() => {
         if (!open) return;
@@ -103,8 +105,10 @@ export function CmdCwd({ view, client, text, onSelect }: {
                 </button>
             ))}
         </div> : null}
-        <button type="button" className="dotcmd-cwd-chip"
-            aria-label={display ? `${text.workingDirectory} ${display}` : text.workingDirectory}
+        <button type="button" className={`dotcmd-cwd-chip${missing ? ' is-missing' : ''}`}
+            aria-label={missing
+                ? text.cmdCwdChipMissing.replace('{path}', display)
+                : (display ? `${text.workingDirectory} ${display}` : text.workingDirectory)}
             onClick={() => {
                 setDraft(view?.display || view?.cwd || '');
                 setError(null);
@@ -114,7 +118,7 @@ export function CmdCwd({ view, client, text, onSelect }: {
                 <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.2c.3 0 .6.1.8.4l.7.9h5.3A1.5 1.5 0 0 1 14 5.8v6.7A1.5 1.5 0 0 1 12.5 14h-9A1.5 1.5 0 0 1 2 12.5z"
                     stroke="currentColor" strokeWidth="1.3" />
             </svg>
-            <span>{display || '…'}</span>
+            <span>{missing ? '⚠ ' : ''}{display || '…'}</span>
             <span aria-hidden="true">{open ? '▴' : '▾'}</span>
         </button>
     </div>;
