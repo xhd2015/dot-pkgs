@@ -7,6 +7,8 @@ type StartRunRequest struct {
 	Command   string `json:"command"`
 	Cwd       string `json:"cwd"`
 	Tab       string `json:"tab"`
+	// Lifetime is how long the command may live. Empty is attached.
+	Lifetime string `json:"lifetime"`
 }
 
 // ReadRunQuery is the query of GET {api}/run.
@@ -30,6 +32,15 @@ type InputRequest struct {
 	Dir       string `json:"dir"`
 	RunID     string `json:"runId"`
 	Data      string `json:"data"`
+}
+
+// SetLifetimeRequest is the JSON body of POST {api}/lifetime: how long a live
+// run may live from now on.
+type SetLifetimeRequest struct {
+	SessionID int64  `json:"sessionId"`
+	Dir       string `json:"dir"`
+	RunID     string `json:"runId"`
+	Lifetime  string `json:"lifetime"`
 }
 
 // SetCwdRequest is the JSON body of PUT {api}/cwd. SessionID and Dir carry

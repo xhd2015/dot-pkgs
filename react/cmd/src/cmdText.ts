@@ -14,6 +14,10 @@ export type CmdText = {
 
     typeCommand: string;
     typeCommandEmpty: string;
+    /** The one control on the composer: attached dies with Eluc, detached outlives it. */
+    attachedBadge: string;
+    detachedBadge: string;
+    detachedTitle: string;
     run: string;
     stop: string;
     wrapLines: string;
@@ -57,6 +61,9 @@ export const defaultCmdText: CmdText = {
     useCmdLabel: 'Use command',
 
     typeCommand: 'Type a command',
+    attachedBadge: 'attached',
+    detachedBadge: 'detached',
+    detachedTitle: 'Keep running after Eluc exits',
     typeCommandEmpty: 'Type a command to run it here',
     run: 'Run',
     stop: 'Stop',

@@ -265,6 +265,18 @@
     color: var(--dotcmd-accent);
 }
 
+/* The lifetime toggle: a whole chain is attached (dies with Eluc), a cut chain
+   is detached (keeps running, and the next server adopts it). */
+.dotcmd-lifetime {
+    flex: none;
+}
+.dotcmd-lifetime.is-on {
+    color: var(--dotcmd-accent);
+}
+.dotcmd-lifetime .dotcmd-btn-label {
+    display: none;
+}
+
 /* Terminal mode: one run's live pty, full pane, above the transcript and the
    composer. The frame is the same positioned box TerminalView fills in the
    Terminal tab, so the xterm surface and its key picker are shared. */

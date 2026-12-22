@@ -177,7 +177,7 @@ func (e *Engine) recentRuns(dir, tab string) []models.CatalogItem {
 			Command:  meta.Command,
 			Source:   "recent",
 			RunID:    meta.RunID,
-			Status:   e.reportedStatus(meta),
+			Status:   e.reportedStatus(e.adopt(dir, meta)),
 			ExitCode: meta.ExitCode,
 			At:       meta.StartedAt,
 			Tab:      meta.Tab,

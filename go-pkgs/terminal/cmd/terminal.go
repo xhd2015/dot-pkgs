@@ -39,14 +39,19 @@ func (a *TerminalAttachment) Snapshot() models.RunMeta { return a.run.snapshot()
 // ValidateTerminal checks the target, run id and live terminal before a
 // transport upgrades its connection.
 func (e *Engine) ValidateTerminal(ctx context.Context, target models.Target, runID string) error {
-	if _, err := e.resolveTarget(ctx, target); err != nil {
+	scope, err := e.resolveTarget(ctx, target)
+	if err != nil {
 		return err
+	}
+	dir, err := e.scopeDir(scope)
+	if err != nil {
+		return internalErr(err.Error())
 	}
 	runID = strings.TrimSpace(runID)
 	if !cmdtypes.IsRunID(runID) {
 		return badRequest("invalid run id")
 	}
-	run := e.runByID(runID)
+	run := e.ensureRun(dir, runID)
 	if run == nil || run.terminal == nil {
 		return notFound("run not found")
 	}

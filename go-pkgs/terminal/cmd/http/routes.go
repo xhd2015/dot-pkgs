@@ -39,6 +39,7 @@ func Register(mux *http.ServeMux, engine *cmd.Engine, routes Routes) {
 	mux.HandleFunc("POST "+api+"/run", h.startRun)
 	mux.HandleFunc("POST "+api+"/input", h.input)
 	mux.HandleFunc("POST "+api+"/stop", h.stop)
+	mux.HandleFunc("POST "+api+"/lifetime", h.lifetime)
 	mux.HandleFunc("DELETE "+api+"/runs", h.clearRuns)
 	mux.HandleFunc(api+"/cwd", h.cwd)
 	mux.HandleFunc(routes.WS, h.terminalWS)

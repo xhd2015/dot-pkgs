@@ -39,6 +39,13 @@ type RunMeta struct {
 	// Tab is the Cmd tab that started the run. Empty means a run recorded
 	// before tabs were told apart: it belongs to the first tab.
 	Tab string `json:"tab,omitempty"`
+	// Lifetime is how long this run may live: "detached" keeps it running
+	// after the server exits. Empty means attached, the default every run
+	// recorded before this field existed had.
+	Lifetime string `json:"lifetime,omitempty"`
+	// Adopted is true for a detached run this server picked up from the host
+	// that kept it alive: the reader sees that it is not one it started.
+	Adopted bool `json:"adopted,omitempty"`
 }
 
 // RunChunk is one poll's answer: everything after the caller's cursor, plus the

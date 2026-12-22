@@ -90,9 +90,17 @@ func (in *cmdPtyInput) Close() {
 func (r *cmdRun) writeInput(ctx context.Context, data []byte) error {
 	r.mu.Lock()
 	input := r.input
+	host := r.host
 	running := r.meta.Status == cmdtypes.RunStatusRunning
 	r.mu.Unlock()
-	if input == nil || !running {
+	if !running {
+		return errCmdInputClosed
+	}
+	if host != nil {
+		// The pty lives in the host: the bytes go over its socket.
+		return host.Input(data)
+	}
+	if input == nil {
 		return errCmdInputClosed
 	}
 	return input.Write(ctx, data)

@@ -45,7 +45,7 @@ func (h *handler) startRun(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
-	meta, err := h.engine.Start(r.Context(), targetFromBody(body.SessionID, body.Dir), body.Command, body.Cwd, body.Tab)
+	meta, err := h.engine.StartWithLifetime(r.Context(), targetFromBody(body.SessionID, body.Dir), body.Command, body.Cwd, body.Tab, body.Lifetime)
 	if err != nil {
 		writeEngineError(w, err)
 		return
@@ -93,6 +93,23 @@ func (h *handler) input(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	meta, err := h.engine.Input(r.Context(), targetFromBody(body.SessionID, body.Dir), body.RunID, body.Data)
+	if err != nil {
+		writeEngineError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, meta)
+}
+
+// lifetime changes what a live run's exit means: attached stops with this
+// server, detached keeps going and the next server adopts it.
+func (h *handler) lifetime(w http.ResponseWriter, r *http.Request) {
+	var body models.SetLifetimeRequest
+	if err := decodeBody(r, &body); err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+	meta, err := h.engine.SetLifetime(r.Context(), targetFromBody(body.SessionID, body.Dir), body.RunID, body.Lifetime)
 	if err != nil {
 		writeEngineError(w, err)
 		return

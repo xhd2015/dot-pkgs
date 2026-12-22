@@ -29,6 +29,7 @@ import {
     writeCmdComposerHistory,
 } from './cmdComposerHistory.ts';
 import { defaultCmdLogWrapKey, readCmdLogWrap, writeCmdLogWrap } from './cmdLogWrap.ts';
+import { defaultCmdLifetimeKey, nextCmdLifetime, readCmdLifetime, writeCmdLifetime, type CmdLifetime } from './cmdLifetime.ts';
 import { cmdViewAbsPath, cmdViewTarget } from './cmdView.ts';
 import { CmdClearRuns } from './CmdClearRuns.tsx';
 import { cmdSearchAccepted, cmdSearchAppended, cmdSearchIdle, cmdSearchStart } from './cmdPaletteSearch.ts';
@@ -45,10 +46,19 @@ const emptyCatalog: CmdCatalog = { recent: [], history: [], commands: [] };
  * The Cmd tab: a terminal-like transcript of runs with a composer pinned at
  * the bottom. Suggestions float above the field; each run card folds its log.
  */
-export function CmdPanel({ runner, sessionId, internalSessionId, dir, active, tab, cwd: tabCwd, client, text, storagePrefix, logWrapKey, onCwdChange, lastRunId, onRunId, onRunFinished, onOpenFile, renderTerminal, className }: CmdPanelProps) {
+export function CmdPanel({ runner, sessionId, internalSessionId, dir, active, tab, cwd: tabCwd, client, text, storagePrefix, logWrapKey, lifetimeKey, onCwdChange, lastRunId, onRunId, onRunFinished, onOpenFile, renderTerminal, className }: CmdPanelProps) {
     const t = resolveCmdText(text);
     const composerStoragePrefix = storagePrefix ?? defaultCmdComposerStoragePrefix;
     const wrapStorageKey = logWrapKey ?? defaultCmdLogWrapKey;
+    const lifetimeStorageKey = lifetimeKey ?? defaultCmdLifetimeKey;
+    const [lifetime, setLifetime] = useState<CmdLifetime>(() => readCmdLifetime(lifetimeStorageKey));
+    function toggleLifetime() {
+        setLifetime((current) => {
+            const next = nextCmdLifetime(current);
+            writeCmdLifetime(next, lifetimeStorageKey);
+            return next;
+        });
+    }
     const terminalUrl = (r: CmdRef, runId: string) => client.terminalUrl?.(r, runId) ?? cmdTerminalUrl('', defaultCmdWsPath, r, runId);
     const scope = tabCwd ?? '';
     /**
@@ -347,7 +357,7 @@ export function CmdPanel({ runner, sessionId, internalSessionId, dir, active, ta
             setPending(row);
             setOpenKey(null);
             started = true;
-            const meta = await client.start({ ...ref, command: trimmed, cwd: frozenCwd, tab });
+            const meta = await client.start({ ...ref, command: trimmed, cwd: frozenCwd, tab, lifetime });
             runKeys.current.set(meta.runId, row.key);
             setPending((current) => current
                 ? { ...current, runId: meta.runId, status: meta.status }
@@ -462,6 +472,8 @@ export function CmdPanel({ runner, sessionId, internalSessionId, dir, active, ta
                 setQuery(command);
                 setHistoryIndex(-1);
             }}
+            lifetime={lifetime}
+            onLifetime={toggleLifetime}
             onRun={(command) => { void start(command); }}
             onStash={() => {
                 remember(query);

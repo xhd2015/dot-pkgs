@@ -26,6 +26,10 @@ export type CmdRunMeta = {
     ttyInput?: boolean;
     /** The preview Cmd tab that started the run; empty for runs from before tabs carried one. */
     tab?: string;
+    /** How long this run may live: "detached" keeps it running after Eluc exits. */
+    lifetime?: string;
+    /** True for a detached run the server adopted from the host of a previous server. */
+    adopted?: boolean;
 };
 
 export type CmdRunChunk = CmdRunMeta & {
@@ -100,7 +104,9 @@ export interface CmdClient {
     suggest(ref: CmdRef & { q: string; offset?: number; limit?: number; cd?: boolean; cwd?: string; tab?: string }, signal?: AbortSignal): Promise<CmdSuggestPage>;
     cwd(ref: CmdRef, signal?: AbortSignal): Promise<CmdCwdView>;
     putCwd(ref: CmdRef & { path?: string; main?: boolean; cwd?: string }, signal?: AbortSignal): Promise<CmdCwdView>;
-    start(ref: CmdRef & { command: string; cwd?: string; tab?: string }, signal?: AbortSignal): Promise<CmdRunMeta>;
+    start(ref: CmdRef & { command: string; cwd?: string; tab?: string; lifetime?: string }, signal?: AbortSignal): Promise<CmdRunMeta>;
+    /** Change how long a live run may live; only a detached run can go back to attached. */
+    setLifetime?(ref: CmdRef & { runId: string; lifetime: string }, signal?: AbortSignal): Promise<CmdRunMeta>;
     run(ref: CmdRef & { runId: string; cursor: number }, signal?: AbortSignal): Promise<CmdRunChunk>;
     clear(ref: CmdRef & { tab?: string }, signal?: AbortSignal): Promise<CmdCatalog>;
     stop(ref: CmdRef & { runId: string }, signal?: AbortSignal): Promise<CmdRunMeta>;
@@ -245,7 +251,17 @@ export function createHttpCmdClient(options: CmdHttpClientOptions = {}): CmdClie
             const res = await doFetch(`${api}/run`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ ...refBody(ref), command: ref.command, cwd: ref.cwd, tab: ref.tab }),
+                body: JSON.stringify({ ...refBody(ref), command: ref.command, cwd: ref.cwd, tab: ref.tab, lifetime: ref.lifetime }),
+                signal,
+            });
+            if (!res.ok) await fail(res);
+            return await res.json() as CmdRunMeta;
+        },
+        async setLifetime(ref, signal) {
+            const res = await doFetch(`${api}/lifetime`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ ...refBody(ref), runId: ref.runId, lifetime: ref.lifetime }),
                 signal,
             });
             if (!res.ok) await fail(res);

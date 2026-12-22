@@ -35,6 +35,13 @@ type Options struct {
 	HistoryFiles func() []string
 	HomeDir      func() (string, error)
 	Getenv       func(string) string
+	// SpawnHost starts one run's host for a detached run: the process that
+	// keeps the pty and out.log after this one exits. Nil means this host has
+	// no host process to offer, and a detached run is refused.
+	SpawnHost func(dir string) error
+	// Alive reports whether a pid is still there. Nil asks the operating
+	// system; a test supplies the answer instead.
+	Alive func(pid int) bool
 }
 
 // Error is an engine failure classified with an ErrorKind so a transport
@@ -179,6 +186,7 @@ func (e *Engine) workspaceOrEmpty(ctx context.Context, scope models.Scope) strin
 type cmdRun struct {
 	mu         sync.Mutex
 	meta       models.RunMeta
+	host       *hostClient
 	dir        string
 	sessionKey string
 	log        *cmdLogWriter
@@ -274,7 +282,10 @@ func exitCode(err error) (int, bool) {
 
 // startCmdRun spawns the command and returns as soon as it is running; the
 // client follows the log from cursor 0.
-func (e *Engine) startCmdRun(scope models.Scope, workspace, command, tab string) (*cmdRun, error) {
+func (e *Engine) startCmdRun(scope models.Scope, workspace, command, tab, lifetime string) (*cmdRun, error) {
+	if lifetime == LifetimeDetached {
+		return e.startHostRun(scope, workspace, command, tab, lifetime)
+	}
 	contentDir, err := e.scopeDir(scope)
 	if err != nil {
 		return nil, err
@@ -307,6 +318,7 @@ func (e *Engine) startCmdRun(scope models.Scope, workspace, command, tab string)
 			StartedAt:  time.Now().UTC().Format(time.RFC3339),
 			Status:     cmdtypes.RunStatusRunning,
 			Tab:        tab,
+			Lifetime:   lifetime,
 		},
 		cancel: cancel,
 	}
@@ -379,8 +391,13 @@ func (e *Engine) executeRun(ctx context.Context, workspace, command string, sink
 func (e *Engine) stopCmdRun(run *cmdRun) {
 	run.mu.Lock()
 	status := run.meta.Status
+	host := run.host
 	run.mu.Unlock()
 	if status != cmdtypes.RunStatusRunning {
+		return
+	}
+	if host != nil {
+		_ = host.Stop()
 		return
 	}
 	run.cancel()
@@ -400,8 +417,25 @@ func (e *Engine) waitCmdRun(ctx context.Context, run *cmdRun) {
 }
 
 // Start resolves the target and starts one command in the requested (or
-// current) working directory.
+// current) working directory, attached: it dies with this server.
 func (e *Engine) Start(ctx context.Context, target models.Target, command, cwd, tab string) (models.RunMeta, error) {
+	return e.startCmd(ctx, target, command, cwd, tab, LifetimeAttached)
+}
+
+// StartWithLifetime is Start with the lifetime the caller chose. Detached
+// hands the run to a host so a command can outlive this server.
+func (e *Engine) StartWithLifetime(ctx context.Context, target models.Target, command, cwd, tab, lifetime string) (models.RunMeta, error) {
+	value, err := normalizeLifetime(lifetime)
+	if err != nil {
+		return models.RunMeta{}, err
+	}
+	if value == LifetimeDetached && e.opts.SpawnHost == nil {
+		return models.RunMeta{}, conflict("detached runs need a host process, which this server does not have")
+	}
+	return e.startCmd(ctx, target, command, cwd, tab, value)
+}
+
+func (e *Engine) startCmd(ctx context.Context, target models.Target, command, cwd, tab, lifetime string) (models.RunMeta, error) {
 	scope, err := e.resolveTarget(ctx, target)
 	if err != nil {
 		return models.RunMeta{}, err
@@ -432,7 +466,7 @@ func (e *Engine) Start(ctx context.Context, target models.Target, command, cwd, 
 		}
 		workspace = selected
 	}
-	run, err := e.startCmdRun(scope, workspace, command, normalizeTab(tab))
+	run, err := e.startCmdRun(scope, workspace, command, normalizeTab(tab), lifetime)
 	if err != nil {
 		return models.RunMeta{}, internalErr(err.Error())
 	}
@@ -456,14 +490,17 @@ func (e *Engine) Read(ctx context.Context, target models.Target, runID string, c
 	var meta models.RunMeta
 	if run := e.runByID(runID); run != nil {
 		meta = run.snapshot()
-		if _, truncated := run.log.state(); truncated {
-			meta.Truncated = true
+		if run.log != nil {
+			if _, truncated := run.log.state(); truncated {
+				meta.Truncated = true
+			}
 		}
 	} else {
 		meta, err = readCmdMeta(dir, runID)
 		if err != nil {
 			return models.RunChunk{}, notFound("run not found")
 		}
+		meta = e.adopt(dir, meta)
 	}
 	chunk, err := cmdChunk(dir, meta, cursor)
 	if err != nil {
@@ -475,14 +512,19 @@ func (e *Engine) Read(ctx context.Context, target models.Target, runID string, c
 
 // Stop cancels a live run and waits briefly for it to exit.
 func (e *Engine) Stop(ctx context.Context, target models.Target, runID string) (models.RunMeta, error) {
-	if _, err := e.resolveTarget(ctx, target); err != nil {
+	scope, err := e.resolveTarget(ctx, target)
+	if err != nil {
 		return models.RunMeta{}, err
+	}
+	dir, err := e.scopeDir(scope)
+	if err != nil {
+		return models.RunMeta{}, internalErr(err.Error())
 	}
 	runID = strings.TrimSpace(runID)
 	if !cmdtypes.IsRunID(runID) {
 		return models.RunMeta{}, badRequest("invalid run id")
 	}
-	run := e.runByID(runID)
+	run := e.ensureRun(dir, runID)
 	if run == nil {
 		return models.RunMeta{}, notFound("run not found")
 	}
@@ -493,8 +535,13 @@ func (e *Engine) Stop(ctx context.Context, target models.Target, runID string) (
 
 // Input types bytes into one live run's terminal.
 func (e *Engine) Input(ctx context.Context, target models.Target, runID, data string) (models.RunMeta, error) {
-	if _, err := e.resolveTarget(ctx, target); err != nil {
+	scope, err := e.resolveTarget(ctx, target)
+	if err != nil {
 		return models.RunMeta{}, err
+	}
+	dir, err := e.scopeDir(scope)
+	if err != nil {
+		return models.RunMeta{}, internalErr(err.Error())
 	}
 	runID = strings.TrimSpace(runID)
 	if !cmdtypes.IsRunID(runID) {
@@ -506,7 +553,7 @@ func (e *Engine) Input(ctx context.Context, target models.Target, runID, data st
 	if len(data) > cmdtypes.InputMax {
 		return models.RunMeta{}, badRequest("input is too long")
 	}
-	run := e.runByID(runID)
+	run := e.ensureRun(dir, runID)
 	if run == nil {
 		return models.RunMeta{}, notFound("run not found")
 	}

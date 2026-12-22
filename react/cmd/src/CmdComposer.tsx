@@ -7,9 +7,10 @@ import { cmdCdMainIntent, cmdCdRunPath, cmdCwdMissing, cmdRecentText, type CmdPa
 import { cmdEscCancels, cmdPickAcceptable, cmdSuggestShown } from './cmdPaletteSearch.ts';
 import { cmdViewTarget } from './cmdView.ts';
 import type { CmdText } from './cmdText.ts';
+import type { CmdLifetime } from './cmdLifetime.ts';
 
 /** Bottom command field: one empty row, grows to show the full command, Run. */
-export function CmdComposer({ query, picked, rows, starting, total, candidates, stale, dismissed, startError, cwd, client, text, onCwd, onQuery, onPick, onRun, onStash, onHistory, onMore, onDismiss }: {
+export function CmdComposer({ query, picked, rows, starting, total, candidates, stale, dismissed, startError, cwd, client, text, lifetime, onLifetime, onCwd, onQuery, onPick, onRun, onStash, onHistory, onMore, onDismiss }: {
     query: string;
     picked: number;
     rows: CmdPaletteRow[];
@@ -25,6 +26,9 @@ export function CmdComposer({ query, picked, rows, starting, total, candidates, 
     cwd: CmdCwdView | null;
     client: CmdClient;
     text: CmdText;
+    /** What the next command's lifetime is: attached dies with Eluc, detached outlives it. */
+    lifetime: CmdLifetime;
+    onLifetime: () => void;
     onCwd: (path: string) => Promise<void>;
     onQuery: (value: string) => void;
     onPick: (index: number, command?: string) => void;
@@ -88,6 +92,10 @@ export function CmdComposer({ query, picked, rows, starting, total, candidates, 
         </span> : null}
         <CmdCwd view={cwd} client={client} text={text} onSelect={onCwd} />
         <div className="dotcmd-bar">
+            <CmdButton className={`dotcmd-lifetime${lifetime === 'detached' ? ' is-on' : ''}`} variant="text"
+                icon={lifetime === 'detached' ? 'unlink' : 'link'}
+                aria-label={lifetime === 'detached' ? text.detachedBadge : text.attachedBadge}
+                title={text.detachedTitle} onClick={onLifetime} />
             <div className={`dotcmd-field${view ? ' is-view' : ''}`}>
                 <span className="dotcmd-slot">
                     <span className="dotcmd-prompt">$</span>

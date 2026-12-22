@@ -34,6 +34,8 @@ export type CmdPanelProps = {
     storagePrefix?: string;
     /** localStorage key for log line wrapping. */
     logWrapKey?: string;
+    /** localStorage key for the composer's lifetime choice; one per Cmd tab. */
+    lifetimeKey?: string;
     onCwdChange?: (path: string) => void;
     lastRunId?: string;
     onRunId?: (runId: string) => void;
