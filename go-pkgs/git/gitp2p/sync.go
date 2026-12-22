@@ -23,7 +23,8 @@ type SyncRequest struct {
 	Force    bool     `json:"force"`
 	User     string   `json:"user,omitempty"`   // expands a leading "~" in Repo
 	Source   string   `json:"source,omitempty"` // this checkout's path, recorded on the remote
-	Host     string   `json:"host,omitempty"`   // and the machine it runs on
+	OwnerID  string   `json:"owner_id,omitempty"`
+	Host     string   `json:"host,omitempty"` // and the machine it runs on
 
 	// RemoteTree is what this machine's facts call reported for the remote
 	// checkout, plus the paths it found changed. The server uses them for its
@@ -136,11 +137,12 @@ type SyncOptions struct {
 	Uploader    Uploader
 	Claimer     Claimer
 	Initializer Initializer
-	// Source is this checkout's absolute path and Host the machine it runs on;
-	// together they are written into the remote worktree so another agent (or
-	// another machine) cannot silently take it over.
-	Source string
-	Host   string
+	// Source is this checkout's absolute path, and OwnerID and Host identify the
+	// checkout that claims the remote worktree. OwnerID, when set, is the
+	// identity used for the claim; Host remains the machine it runs on.
+	Source  string
+	OwnerID string
+	Host    string
 	// OnStage, when set, is called as Sync reaches each milestone, with the
 	// result filled in as far as it goes. Stage is one of "init", "local",
 	// "classified" or "sending". A CLI uses it to print progress while the work
@@ -260,9 +262,9 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 	// Who owns this worktree? Checked before anything travels: two agents on one
 	// machine (or two machines) must not write into the same checkout, and force
 	// does not override a claim that belongs to someone else.
-	this := Owner{Source: o.Source, Host: o.Host, User: o.User}
+	this := Owner{Source: o.Source, OwnerID: o.OwnerID, Host: o.Host, User: o.User}
 	res.Owner = this
-	if remote.State == StatePathRepo && remote.Mapping != nil && !remote.Mapping.Matches(this.Source, this.Host) {
+	if remote.State == StatePathRepo && remote.Mapping != nil && !remote.Mapping.Matches(this.Source, this.OwnerID, this.Host) {
 		// The record arrived with the facts: it lives on the server's disk, so the
 		// comparison has to use what /facts reported rather than re-reading a path
 		// that does not exist here.
@@ -580,6 +582,7 @@ func Sync(ctx context.Context, o SyncOptions) (SyncResult, error) {
 		Force:             o.Force,
 		User:              o.User,
 		Source:            o.Source,
+		OwnerID:           o.OwnerID,
 		Host:              o.Host,
 		RemoteTree:        remote.Tree,
 		RemoteDirty:       remote.Dirty,

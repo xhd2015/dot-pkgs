@@ -113,6 +113,26 @@ func TildeHome(path string) string {
 	return tildeHomeAbs(abs)
 }
 
+// FoldHome rewrites an absolute path under the current user's home directory
+// to the portable "~" or "~/..." form. It is the persistence counterpart of
+// ExpandHome: values written to state files stay independent of which home
+// prefix (host or pod) reads them. Non-absolute paths and paths outside home
+// are returned unchanged.
+func FoldHome(path string) string {
+	if path == "" || !filepath.IsAbs(path) {
+		return path
+	}
+	return tildeHomeAbs(filepath.Clean(path))
+}
+
+// ExpandHome expands the portable "~" or "~/..." form written by FoldHome back
+// against the current user's home directory. It is an alias of Expand with the
+// storage-oriented name; other paths, including unsupported "~user" forms, are
+// returned unchanged.
+func ExpandHome(path string) string {
+	return Expand(path)
+}
+
 // tildeHomeAbs applies home-tilde rules to an already-absolute path.
 // Returns "~", "~/...", or abs. Shared by TildeHome and ShortFrom.
 func tildeHomeAbs(abs string) string {

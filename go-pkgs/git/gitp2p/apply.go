@@ -33,10 +33,11 @@ type ApplyOptions struct {
 	NoBackup bool
 	// Timeout bounds each git invocation (0 means DefaultGitTimeout).
 	Timeout time.Duration
-	// Source and Host identify the checkout that is applying. The claim is
-	// recorded on the worktree so another checkout is refused next time.
-	Source string
-	Host   string
+	// Source, OwnerID and Host identify the checkout that is applying. The claim
+	// is recorded on the worktree so another checkout is refused next time.
+	Source  string
+	OwnerID string
+	Host    string
 	// User owns the checkout afterwards. The server applies as root, so without
 	// this the working tree and the worktree's git dir (FETCH_HEAD, index, logs)
 	// are left root-owned and the user cannot run git or edit a file there.
@@ -394,7 +395,7 @@ func recordOwner(o ApplyOptions) {
 	if err != nil {
 		return
 	}
-	_ = WriteOwner(gitDir, Owner{Source: o.Source, Host: o.Host, User: o.User})
+	_ = WriteOwner(gitDir, Owner{Source: o.Source, OwnerID: o.OwnerID, Host: o.Host, User: o.User})
 }
 
 // handBackOwnership gives the checkout back to the user it belongs to. The apply

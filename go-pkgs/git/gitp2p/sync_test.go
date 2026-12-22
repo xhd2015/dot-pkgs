@@ -91,6 +91,7 @@ func (u *dirUploader) UploadSync(ctx context.Context, req SyncRequest, bundle []
 		Dir:        u.dir,
 		User:       req.User,
 		Source:     req.Source,
+		OwnerID:    req.OwnerID,
 		Host:       req.Host,
 		BundlePath: name,
 		Target:     req.Target,

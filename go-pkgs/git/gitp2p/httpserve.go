@@ -552,7 +552,7 @@ func (h *handler) serveClaim(w http.ResponseWriter, r *http.Request, encoded str
 		writeResolveError(w, fmt.Errorf("%s is not a git checkout", dir))
 		return
 	}
-	this := Owner{Source: req.Source, Host: req.Host, User: req.User}
+	this := Owner{Source: req.Source, OwnerID: req.OwnerID, Host: req.Host, User: req.User}
 	if err := CheckOwner(gitDir, dir, this); err != nil {
 		writeMappingError(w, err)
 		return
@@ -766,8 +766,8 @@ func (h *handler) serveSyncWith(w http.ResponseWriter, r *http.Request, encoded 
 	// the answer authoritative (a concurrent sync may have recorded its claim in
 	// between). Force never overrides someone else's claim.
 	gitDir, gitDirErr := AbsGitDir(dir)
-	if gitDirErr == nil && (meta.Source != "" || meta.Host != "") {
-		if err := CheckOwner(gitDir, dir, Owner{Source: meta.Source, Host: meta.Host, User: meta.User}); err != nil {
+	if gitDirErr == nil && (meta.Source != "" || meta.OwnerID != "" || meta.Host != "") {
+		if err := CheckOwner(gitDir, dir, Owner{Source: meta.Source, OwnerID: meta.OwnerID, Host: meta.Host, User: meta.User}); err != nil {
 			writeMappingError(w, err)
 			return
 		}
@@ -776,6 +776,7 @@ func (h *handler) serveSyncWith(w http.ResponseWriter, r *http.Request, encoded 
 	opts.Dir = dir
 	opts.User = meta.User
 	opts.Source = meta.Source
+	opts.OwnerID = meta.OwnerID
 	opts.Host = meta.Host
 	opts.Target = strings.TrimSpace(meta.Target)
 	opts.Snapshot = strings.TrimSpace(meta.Snapshot)

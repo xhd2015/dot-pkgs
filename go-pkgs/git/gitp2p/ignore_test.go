@@ -521,7 +521,8 @@ func TestOwnerRecordedAndEnforced(t *testing.T) {
 	opts := syncOpts(local, remote, up)
 	opts.Claimer = &dirClaimer{dir: remote}
 	opts.Source = "/Users/a/src/repo"
-	opts.Host = "mac-a"
+	opts.OwnerID = "mac-a"
+	opts.Host = "host-a"
 
 	res, err := Sync(context.Background(), opts)
 	if err != nil {
@@ -537,7 +538,7 @@ func TestOwnerRecordedAndEnforced(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner := ReadOwner(gitDir)
-	if owner == nil || owner.Source != "/Users/a/src/repo" || owner.Host != "mac-a" {
+	if owner == nil || owner.Source != "/Users/a/src/repo" || owner.OwnerID != "mac-a" || owner.Host != "host-a" {
 		t.Fatalf("recorded owner = %+v", owner)
 	}
 
@@ -551,7 +552,8 @@ func TestOwnerRecordedAndEnforced(t *testing.T) {
 	other := syncOpts(local, remote, &dirUploader{dir: remote})
 	other.Claimer = &dirClaimer{dir: remote}
 	other.Source = "/Users/a/src/other"
-	other.Host = "mac-a"
+	other.OwnerID = "mac-a"
+	other.Host = "host-a"
 	other.Force = true // force must not bypass the claim
 	_, err = Sync(context.Background(), other)
 	me, ok := err.(*MappingError)
@@ -569,7 +571,8 @@ func TestOwnerRecordedAndEnforced(t *testing.T) {
 	otherHost := syncOpts(local, remote, &dirUploader{dir: remote})
 	otherHost.Claimer = &dirClaimer{dir: remote}
 	otherHost.Source = "/Users/a/src/repo"
-	otherHost.Host = "mac-b"
+	otherHost.OwnerID = "mac-b"
+	otherHost.Host = "host-a"
 	if _, err := Sync(context.Background(), otherHost); err == nil {
 		t.Fatal("a different host must not take over the worktree")
 	}
@@ -584,7 +587,7 @@ func TestOwnerRecordedOnTheRemoteByTheServer(t *testing.T) {
 	// uses: address the server with a SyncRequest carrying the identity.
 	body, target, snapshot := syncRequest(t, local, remote)
 	req := SyncRequest{Repo: remote, Target: target, Snapshot: snapshot,
-		Ignored: DefaultExcludes(), Source: "/Users/a/src/repo", Host: "mac-a"}
+		Ignored: DefaultExcludes(), Source: "/Users/a/src/repo", OwnerID: "mac-a", Host: "host-a"}
 	res, out := postSync(t, srv.URL, remote, body, req)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d body = %s", res.StatusCode, out)
@@ -593,14 +596,14 @@ func TestOwnerRecordedOnTheRemoteByTheServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if owner := ReadOwner(gitDir); owner == nil || owner.Source != "/Users/a/src/repo" {
+	if owner := ReadOwner(gitDir); owner == nil || owner.Source != "/Users/a/src/repo" || owner.OwnerID != "mac-a" {
 		t.Fatalf("owner = %+v", owner)
 	}
 	// A second request from another checkout is refused with the owner details.
 	writeFile(t, local, "mod.txt", "another checkout would send this\n")
 	body2, target2, snapshot2 := syncRequest(t, local, remote)
 	req2 := SyncRequest{Repo: remote, Target: target2, Snapshot: snapshot2,
-		Ignored: DefaultExcludes(), Source: "/Users/a/src/other", Host: "mac-a"}
+		Ignored: DefaultExcludes(), Source: "/Users/a/src/other", OwnerID: "mac-a", Host: "host-a"}
 	res2, out2 := postSync(t, srv.URL, remote, body2, req2)
 	if res2.StatusCode != http.StatusConflict {
 		t.Fatalf("status = %d body = %s, want 409", res2.StatusCode, out2)
@@ -620,11 +623,11 @@ func TestFactsReportTheOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteOwner(gitDir, Owner{Source: "/Users/a/src/repo", Host: "mac-a", User: "modern-go"}); err != nil {
+	if err := WriteOwner(gitDir, Owner{Source: "/Users/a/src/repo", OwnerID: "mac-a", Host: "host-a", User: "modern-go"}); err != nil {
 		t.Fatal(err)
 	}
 	got := probeDir(t, remote, FactsRequest{Mode: IgnoreUnion})
-	if got.Mapping == nil || got.Mapping.Source != "/Users/a/src/repo" {
+	if got.Mapping == nil || got.Mapping.Source != "/Users/a/src/repo" || got.Mapping.OwnerID != "mac-a" || got.Mapping.Host != "host-a" {
 		t.Fatalf("facts mapping = %+v", got.Mapping)
 	}
 	if got.GitDir == "" {
@@ -673,23 +676,36 @@ func TestToplevelIsTheWorktreeRoot(t *testing.T) {
 
 // TestOwnerMatches covers the small rules of the comparison.
 func TestOwnerMatches(t *testing.T) {
-	o := &Owner{Source: "/a", Host: "h1"}
-	if !o.Matches("/a", "h1") {
-		t.Fatal("same source and host must match")
+	o := &Owner{Source: "/a", OwnerID: "mac-a", Host: "h1"}
+	if !o.Matches("/a", "mac-a", "h1") {
+		t.Fatal("same source and owner_id must match")
 	}
-	if o.Matches("/b", "h1") {
+	if !o.Matches("/a", "mac-a", "h2") {
+		t.Fatal("owner_id decides and a different host must still match")
+	}
+	if o.Matches("/b", "mac-a", "h1") {
 		t.Fatal("different source must not match")
 	}
-	if o.Matches("/a", "h2") {
-		t.Fatal("different host must not match")
+	if o.Matches("/a", "mac-b", "h1") {
+		t.Fatal("different owner_id must not match")
 	}
 	// A record from before hosts were recorded still matches on the path.
 	legacy := &Owner{Source: "/a"}
-	if !legacy.Matches("/a", "h2") {
+	if !legacy.Matches("/a", "h2", "") {
 		t.Fatal("a record without a host must match on the path")
 	}
+	legacyHost := &Owner{Source: "/a", Host: "h1"}
+	if !legacyHost.Matches("/a", "", "h1") {
+		t.Fatal("a legacy record must match the same host")
+	}
+	if legacyHost.Matches("/a", "", "h2") {
+		t.Fatal("a legacy record must reject a different host")
+	}
+	if !legacyHost.Matches("/a", "mac-a", "h1") {
+		t.Fatal("a legacy record without owner_id falls back to host")
+	}
 	var none *Owner
-	if !none.Matches("/anything", "h") {
+	if !none.Matches("/anything", "mac-a", "h") {
 		t.Fatal("no record means free")
 	}
 }
@@ -700,8 +716,8 @@ func TestClaimEndpoint(t *testing.T) {
 	local, remote := pair(t)
 	srv := newHandler(t, filepath.Dir(remote))
 
-	post := func(source, host string) (int, string) {
-		body, err := json.Marshal(map[string]string{"source": source, "host": host})
+	post := func(source, ownerID, host string) (int, string) {
+		body, err := json.Marshal(map[string]string{"source": source, "owner_id": ownerID, "host": host})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -714,22 +730,22 @@ func TestClaimEndpoint(t *testing.T) {
 		return resp.StatusCode, string(out)
 	}
 
-	if code, out := post("/Users/a/src/repo", "mac-a"); code != http.StatusOK {
+	if code, out := post("/Users/a/src/repo", "mac-a", "host-a"); code != http.StatusOK {
 		t.Fatalf("claim = %d %s", code, out)
 	}
 	gitDir, err := AbsGitDir(remote)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if owner := ReadOwner(gitDir); owner == nil || owner.Source != "/Users/a/src/repo" {
+	if owner := ReadOwner(gitDir); owner == nil || owner.Source != "/Users/a/src/repo" || owner.OwnerID != "mac-a" || owner.Host != "host-a" {
 		t.Fatalf("owner = %+v", owner)
 	}
 	// Same checkout again is a no-op, not an error.
-	if code, out := post("/Users/a/src/repo", "mac-a"); code != http.StatusOK {
+	if code, out := post("/Users/a/src/repo", "mac-a", "host-a"); code != http.StatusOK {
 		t.Fatalf("re-claim = %d %s", code, out)
 	}
 	// Another checkout is refused and the record is untouched.
-	code, out := post("/Users/a/src/other", "mac-a")
+	code, out := post("/Users/a/src/other", "mac-a", "host-a")
 	if code != http.StatusConflict {
 		t.Fatalf("claim by another checkout = %d %s, want 409", code, out)
 	}
@@ -738,6 +754,11 @@ func TestClaimEndpoint(t *testing.T) {
 	}
 	if owner := ReadOwner(gitDir); owner.Source != "/Users/a/src/repo" {
 		t.Fatalf("owner changed: %+v", owner)
+	}
+	// Same checkout path with a different owner_id is refused.
+	code, out = post("/Users/a/src/repo", "mac-b", "host-a")
+	if code != http.StatusConflict {
+		t.Fatalf("claim by another owner_id = %d %s, want 409", code, out)
 	}
 	_ = local
 }
@@ -765,10 +786,10 @@ func TestMappingConflictAnswersWithTheGitDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteOwner(gitDir, Owner{Source: "/Users/a/src/repo", Host: "mac-a"}); err != nil {
+	if err := WriteOwner(gitDir, Owner{Source: "/Users/a/src/repo", OwnerID: "mac-a", Host: "host-a"}); err != nil {
 		t.Fatal(err)
 	}
-	body, _ := json.Marshal(map[string]string{"source": "/Users/a/src/other", "host": "mac-a"})
+	body, _ := json.Marshal(map[string]string{"source": "/Users/a/src/other", "owner_id": "mac-a", "host": "host-a"})
 	resp, err := httpPostJSON(srv.URL+"/api/gitp2p/"+EncodeRepo(remote)+"/claim", body)
 	if err != nil {
 		t.Fatal(err)
@@ -815,10 +836,11 @@ func TestSyncRefusesAnOwnerReportedByTheServer(t *testing.T) {
 	up := &dirUploader{dir: remote}
 	opts := syncOpts(local, remote, up)
 	opts.Source = "/Users/me/other"
-	opts.Host = "mac-a"
+	opts.OwnerID = "mac-a"
+	opts.Host = "host-a"
 	opts.Facts = factsWithOwner{
 		inner:  fakeFacts{dir: remote},
-		owner:  &Owner{Source: "/Users/them/repo", Host: "mac-b", RecordedAt: "2026-12-15T19:02:11+08:00"},
+		owner:  &Owner{Source: "/Users/them/repo", OwnerID: "mac-b", Host: "host-b", RecordedAt: "2026-12-15T19:02:11+08:00"},
 		gitDir: "/work/repos/x/worktrees/y", // a path that does not exist here
 	}
 	writeFile(t, local, "mod.txt", "changed\n")

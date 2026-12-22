@@ -21,18 +21,25 @@ const ownerFile = "gitp2p.json"
 // to use the same path.
 type Owner struct {
 	Source     string `json:"source"` // absolute path of the local checkout
+	OwnerID    string `json:"owner_id,omitempty"`
 	Host       string `json:"host,omitempty"`
 	User       string `json:"user,omitempty"`
 	RecordedAt string `json:"recorded_at,omitempty"`
 }
 
 // Matches reports whether this record was written by the given checkout.
-func (o *Owner) Matches(source, host string) bool {
+func (o *Owner) Matches(source, ownerID, host string) bool {
 	if o == nil {
 		return true
 	}
 	if o.Source != source {
 		return false
+	}
+	if o.OwnerID != "" {
+		if ownerID != "" && o.OwnerID != ownerID {
+			return false
+		}
+		return true
 	}
 	// An old record may carry no host: fall back to the path alone.
 	if o.Host != "" && host != "" && o.Host != host {
@@ -47,7 +54,13 @@ func (o *Owner) String() string {
 		return "(none)"
 	}
 	s := o.Source
-	if o.Host != "" {
+	if o.OwnerID != "" {
+		s += " (owner_id " + o.OwnerID
+		if o.RecordedAt != "" {
+			s += ", recorded " + o.RecordedAt
+		}
+		s += ")"
+	} else if o.Host != "" {
 		s += " (host " + o.Host
 		if o.RecordedAt != "" {
 			s += ", recorded " + o.RecordedAt
@@ -153,7 +166,7 @@ func WriteOwner(gitDir string, o Owner) error {
 // different checkout. No record means free: the caller records it afterwards.
 func CheckOwner(gitDir, remotePath string, this Owner) error {
 	owner := ReadOwner(gitDir)
-	if owner == nil || owner.Matches(this.Source, this.Host) {
+	if owner == nil || owner.Matches(this.Source, this.OwnerID, this.Host) {
 		return nil
 	}
 	return &MappingError{Remote: remotePath, Owner: owner, This: this, GitDir: gitDir}

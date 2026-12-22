@@ -89,6 +89,10 @@ func expandTilde(pattern string) string {
 func readCwdState(dir string) models.CwdState {
 	var state models.CwdState
 	_ = readJSONFile(cwdPath(dir), &state)
+	state.Cwd = pathfmt.ExpandHome(state.Cwd)
+	for i, recent := range state.Recent {
+		state.Recent[i] = pathfmt.ExpandHome(recent)
+	}
 	return state
 }
 
@@ -96,7 +100,15 @@ func writeCwdState(dir string, state models.CwdState) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return writeJSONFile(cwdPath(dir), state)
+	stored := state
+	stored.Cwd = pathfmt.FoldHome(state.Cwd)
+	if len(state.Recent) > 0 {
+		stored.Recent = make([]string, len(state.Recent))
+		for i, recent := range state.Recent {
+			stored.Recent[i] = pathfmt.FoldHome(recent)
+		}
+	}
+	return writeJSONFile(cwdPath(dir), stored)
 }
 
 func rememberCwd(recent []string, cwd string) []string {
