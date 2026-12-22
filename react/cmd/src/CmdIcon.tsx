@@ -17,7 +17,9 @@ export type CmdIconName =
     | 'back'
     | 'folder'
     | 'file'
-    | 'external';
+    | 'external'
+    | 'link'
+    | 'unlink';
 
 /** Small inline icon set: the package has no icon-library dependency. */
 export function CmdIcon({ name, ...props }: { name: CmdIconName } & SVGProps<SVGSVGElement>) {
@@ -66,5 +68,11 @@ export function CmdIcon({ name, ...props }: { name: CmdIconName } & SVGProps<SVG
             return <svg {...common}><path d="M6 3h8l4 4v14H6zM14 3v4h4" /></svg>;
         case 'external':
             return <svg {...common}><path d="M14 4h6v6M20 4l-9 9M19 14v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg>;
+        // Two links of the same chain: whole means this run is tied to Eluc's
+        // life, cut through means it lives on its own.
+        case 'link':
+            return <svg {...common}><path d="M10.6 13.4a4.6 4.6 0 0 0 6.7.5l1.9-1.9a4.6 4.6 0 0 0-6.5-6.5l-1 1" /><path d="M13.4 10.6a4.6 4.6 0 0 0-6.7-.5l-1.9 1.9a4.6 4.6 0 0 0 6.5 6.5l1-1" /></svg>;
+        case 'unlink':
+            return <svg {...common}><path d="M10.6 13.4a4.6 4.6 0 0 0 6.7.5l1.9-1.9a4.6 4.6 0 0 0-6.5-6.5l-1 1" /><path d="M13.4 10.6a4.6 4.6 0 0 0-6.7-.5l-1.9 1.9a4.6 4.6 0 0 0 6.5 6.5l1-1" /><path d="M4.6 19.4 19.4 4.6" /></svg>;
     }
 }

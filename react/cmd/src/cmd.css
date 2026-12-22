@@ -259,6 +259,12 @@
     color: var(--dotcmd-accent);
 }
 
+/* The key button stands for the tty input bar: it is lit while that bar is open,
+   the same way the terminal button is lit while the terminal pane is. */
+.dotcmd-inputbtn.is-on {
+    color: var(--dotcmd-accent);
+}
+
 /* Terminal mode: one run's live pty, full pane, above the transcript and the
    composer. The frame is the same positioned box TerminalView fills in the
    Terminal tab, so the xterm surface and its key picker are shared. */

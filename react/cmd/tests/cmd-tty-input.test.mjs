@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { cmdTtyAttachable, cmdTtyFieldType, cmdTtyInterrupt, cmdTtyLine } from '../src/cmdTtyInput.ts';
+import { cmdTtyAttachable, cmdTtyFieldType, cmdTtyInterrupt, cmdTtyLine, cmdTtyPasswordDefault } from '../src/cmdTtyInput.ts';
 
 test('a tty line is sent with a carriage return', () => {
     assert.equal(cmdTtyLine('hunter2'), 'hunter2\r');
@@ -25,4 +25,10 @@ test('password mode masks the field without changing what is sent', () => {
     assert.equal(cmdTtyFieldType(true), 'password');
     // The line itself is still the typed text plus CR: the mask is display-only.
     assert.equal(cmdTtyLine('hunter2'), 'hunter2\r');
+});
+
+test('the input bar opens masked', () => {
+    // A tty line answers a login or sudo prompt: the default is the masked field.
+    assert.equal(cmdTtyPasswordDefault, true);
+    assert.equal(cmdTtyFieldType(cmdTtyPasswordDefault), 'password');
 });

@@ -19,6 +19,13 @@ export function cmdTtyAttachable(runId: string | undefined, ttyInput: boolean | 
     return live && !!runId && ttyInput === true;
 }
 
+/**
+ * What the bar opens in: masked. A tty line is what answers a login or sudo
+ * prompt, so the first thing typed must not sit in plain sight on the screen;
+ * the eye button reveals it for one glance.
+ */
+export const cmdTtyPasswordDefault = true;
+
 /** The input's HTML type: masked in password mode, plain text otherwise. */
 export function cmdTtyFieldType(passwordMode: boolean): 'text' | 'password' {
     return passwordMode ? 'password' : 'text';

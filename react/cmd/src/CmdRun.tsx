@@ -5,7 +5,7 @@ import { CmdCopyButton } from './CmdCopyButton.tsx';
 import { CmdLog } from './CmdLog.tsx';
 import { CmdTerminal, type CmdTerminalRenderer } from './CmdTerminal.tsx';
 import { cmdRunStatusClass, cmdRunStatusText, type CmdPaletteItem } from './cmdCatalog.ts';
-import { cmdTtyAttachable, cmdTtyFieldType, cmdTtyInterrupt, cmdTtyLine } from './cmdTtyInput.ts';
+import { cmdTtyAttachable, cmdTtyFieldType, cmdTtyInterrupt, cmdTtyLine, cmdTtyPasswordDefault } from './cmdTtyInput.ts';
 import type { CmdText } from './cmdText.ts';
 
 /** One Cmd execution: command header, copy, optional stop, tty input, collapsible log. */
@@ -36,7 +36,7 @@ export function CmdRun({ run, index, open, log, live, error, wrap, stopping, tty
     const [draft, setDraft] = useState('');
     const [sending, setSending] = useState(false);
     const [inputError, setInputError] = useState<string | null>(null);
-    const [passwordMode, setPasswordMode] = useState(false);
+    const [passwordMode, setPasswordMode] = useState(cmdTtyPasswordDefault);
     const [terminalOpen, setTerminalOpen] = useState(false);
     const fieldRef = useRef<HTMLInputElement | null>(null);
 
@@ -47,6 +47,9 @@ export function CmdRun({ run, index, open, log, live, error, wrap, stopping, tty
 
     function openInput() {
         if (!open) onToggle();
+        // Each open starts masked again: a draft left visible, or revealed for
+        // a glance and then closed, must not be what the next prompt shows.
+        setPasswordMode(cmdTtyPasswordDefault);
         setInputOpen(true);
     }
 
@@ -110,7 +113,8 @@ export function CmdRun({ run, index, open, log, live, error, wrap, stopping, tty
                 <span className="dotcmd-runacts">
                     {canInput ? <CmdButton className={`dotcmd-terminalbtn${terminalOpen ? ' is-on' : ''}`}
                         variant="text" icon="terminal" aria-label={text.terminalMode} aria-pressed={terminalOpen} onClick={toggleTerminal} /> : null}
-                    {canInput ? <CmdButton variant="text" icon="key" aria-label={text.ttyInput} onClick={openInput} /> : null}
+                    {canInput ? <CmdButton className={`dotcmd-inputbtn${showInput ? ' is-on' : ''}`}
+                        variant="text" icon="key" aria-label={text.ttyInput} aria-pressed={showInput} onClick={openInput} /> : null}
                     {live && onStop ? <CmdButton variant="text" danger icon="stop" loading={stopping} aria-label={text.stop} onClick={onStop} /> : null}
                 </span>
             </span>
