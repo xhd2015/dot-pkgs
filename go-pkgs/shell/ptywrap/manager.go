@@ -17,7 +17,10 @@ import (
 
 // Manager tracks PTY sessions in memory.
 type Manager struct {
-	mu       sync.Mutex
+	mu sync.Mutex
+	// ensureMu serializes EnsureShell so two concurrent opens for the same tab
+	// cannot both miss the lookup and create two shells under one name.
+	ensureMu sync.Mutex
 	sessions map[string]*session
 	counter  int
 	Spawn    SpawnOptions
@@ -98,6 +101,77 @@ func (m *Manager) CreateCommand(name, cwd string, command []string) (SessionInfo
 // CreateCommandWithID starts a new PTY session using a caller-supplied session id.
 func (m *Manager) CreateCommandWithID(id, name, cwd string, command []string) (SessionInfo, error) {
 	s, err := m.createCommandWithID(id, name, cwd, command)
+	if err != nil {
+		return SessionInfo{}, err
+	}
+	return s.info(false), nil
+}
+
+// CreateShell starts a new login shell session and returns its info.
+func (m *Manager) CreateShell(name, cwd string) (SessionInfo, error) {
+	s, err := m.createShell(name, cwd)
+	if err != nil {
+		return SessionInfo{}, err
+	}
+	return s.info(false), nil
+}
+
+// ListSessions returns every session the manager tracks, oldest first.
+//
+// The REST list pages its answer; a caller that needs the whole table (a page
+// resolving its tabs' live shells in one request) asks for it through here.
+func (m *Manager) ListSessions() []SessionInfo {
+	m.mu.Lock()
+	sessionList := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessionList = append(sessionList, s)
+	}
+	m.mu.Unlock()
+
+	sort.Slice(sessionList, func(i, j int) bool {
+		return sessionList[i].createdAt.Before(sessionList[j].createdAt)
+	})
+	out := make([]SessionInfo, 0, len(sessionList))
+	for _, s := range sessionList {
+		s.mu.Lock()
+		connected := s.writerConn != nil || len(s.observers) > 0 || len(s.attachers) > 0
+		s.mu.Unlock()
+		out = append(out, s.info(connected))
+	}
+	return out
+}
+
+// EnsureShell returns the live shell named name, creating one in cwd when none
+// is running. A tab names its pty by its own address, so retrying an open must
+// find the shell the previous open created rather than start a second one.
+func (m *Manager) EnsureShell(name, cwd string) (SessionInfo, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return SessionInfo{}, fmt.Errorf("name is required")
+	}
+	m.ensureMu.Lock()
+	defer m.ensureMu.Unlock()
+
+	m.mu.Lock()
+	var existing *session
+	for _, s := range m.sessions {
+		if s.name != name {
+			continue
+		}
+		s.mu.Lock()
+		exited := s.exited
+		s.mu.Unlock()
+		if !exited {
+			existing = s
+			break
+		}
+	}
+	m.mu.Unlock()
+	if existing != nil {
+		return existing.info(false), nil
+	}
+
+	s, err := m.createShell(name, cwd)
 	if err != nil {
 		return SessionInfo{}, err
 	}
