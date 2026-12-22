@@ -119,6 +119,7 @@ type hostServer struct {
 	subs      map[chan []byte]struct{}
 	done      bool
 	cancelled bool
+	childPID  int
 	doneCh    chan struct{}
 	exit      HostExit
 	cancel    context.CancelFunc
@@ -227,6 +228,12 @@ func (h *hostServer) childStarted(pid int) { h.announce(pid) }
 // child it holds. Written before the child exists (pid 0) and again with it,
 // so a server that arrives mid-start still finds the address.
 func (h *hostServer) announce(childPID int) {
+	h.mu.Lock()
+	if childPID > 0 {
+		h.childPID = childPID
+	}
+	childPID = h.childPID
+	h.mu.Unlock()
 	info := HostInfo{
 		Addr:      h.addr,
 		HostPID:   os.Getpid(),
@@ -348,6 +355,7 @@ func (h *hostServer) handle(conn net.Conn) {
 		info := &HostInfo{
 			Addr:      h.addr,
 			HostPID:   os.Getpid(),
+			ChildPID:  h.childPID,
 			StartedAt: h.meta.StartedAt,
 			Command:   h.meta.Command,
 			Cwd:       h.meta.Cwd,

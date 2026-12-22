@@ -359,6 +359,11 @@ export function cmdPaletteRows(items: CmdPaletteItem[], query: string): CmdPalet
 }
 
 /** The palette row for a server suggestion. */
+/** The note under a run this server adopted: {pid} is the process it runs as. */
+export function cmdAdoptedNote(template: string, pid?: number): string {
+    return template.replace('{pid}', pid ? String(pid) : '');
+}
+
 export function cmdItemOfSuggest(item: CmdCatalogItem): CmdPaletteItem {
     return {
         command: item.command,

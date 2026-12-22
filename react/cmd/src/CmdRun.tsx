@@ -4,7 +4,7 @@ import { CmdButton } from './CmdButton.tsx';
 import { CmdCopyButton } from './CmdCopyButton.tsx';
 import { CmdLog } from './CmdLog.tsx';
 import { CmdTerminal, type CmdTerminalRenderer } from './CmdTerminal.tsx';
-import { cmdRunStatusClass, cmdRunStatusText, type CmdPaletteItem } from './cmdCatalog.ts';
+import { cmdAdoptedNote, cmdRunStatusClass, cmdRunStatusText, type CmdPaletteItem } from './cmdCatalog.ts';
 import { cmdTtyAttachable, cmdTtyFieldType, cmdTtyInterrupt, cmdTtyLine, cmdTtyPasswordDefault } from './cmdTtyInput.ts';
 import type { CmdText } from './cmdText.ts';
 
@@ -128,7 +128,7 @@ export function CmdRun({ run, index, open, log, live, error, wrap, stopping, tty
             </span>
         </div>
         {run.adopted ? <div className="dotcmd-runnote" title={text.adoptedNote}>
-            {text.adoptedNote.replace('{pid}', String(run.pid ?? ''))}
+            {cmdAdoptedNote(text.adoptedNote, run.pid)}
         </div> : null}
         {open ? <div className="dotcmd-runlog">
             <CmdLog log={log} live={live} error={error} wrap={wrap} text={text} />

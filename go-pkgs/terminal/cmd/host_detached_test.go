@@ -107,6 +107,10 @@ func TestDetachedRunOutlivesTheEngineAndIsAdopted(t *testing.T) {
 	if !adopted.Adopted {
 		t.Fatalf("adopted = false, meta = %+v", adopted.RunMeta)
 	}
+	// The pid a card names is the child's, learned from the host that holds it.
+	if adopted.PID != 77 {
+		t.Fatalf("adopted pid = %d, want 77", adopted.PID)
+	}
 	stopped, err := second.Stop(context.Background(), models.Target{SessionID: 1}, meta.RunID)
 	if err != nil {
 		t.Fatal(err)

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { cmdAdoptedNote } from '../src/cmdCatalog.ts';
 import { cmdLifetimeLabel, nextCmdLifetime, readCmdLifetime, writeCmdLifetime } from '../src/cmdLifetime.ts';
 
 test('a tab gives the next command attached until someone detaches it', () => {
@@ -22,4 +23,11 @@ test('the toggle flips between the two lifetimes and names them', () => {
     assert.equal(nextCmdLifetime('detached'), 'attached');
     assert.equal(cmdLifetimeLabel('attached'), 'attached');
     assert.equal(cmdLifetimeLabel('detached'), 'detached');
+});
+
+test('an adopted run names the process it runs as', () => {
+    const template = 'started by a previous Eluc · pid {pid}';
+    assert.equal(cmdAdoptedNote(template, 48120), 'started by a previous Eluc · pid 48120');
+    // A row that somehow carries no pid still reads as a sentence, not a number.
+    assert.equal(cmdAdoptedNote(template, undefined), 'started by a previous Eluc · pid ');
 });

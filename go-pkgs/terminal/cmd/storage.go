@@ -173,11 +173,14 @@ func (e *Engine) recentRuns(dir, tab string) []models.CatalogItem {
 		if err != nil || meta.Command == "" || !tabMatches(meta.Tab, tab) {
 			continue
 		}
+		// Adopt before reading the row: a detached run's pid and adopted flag
+		// are facts this server learns from the host it found.
+		meta = e.adopt(dir, meta)
 		items = append(items, models.CatalogItem{
 			Command:  meta.Command,
 			Source:   "recent",
 			RunID:    meta.RunID,
-			Status:   e.reportedStatus(e.adopt(dir, meta)),
+			Status:   e.reportedStatus(meta),
 			ExitCode: meta.ExitCode,
 			At:       meta.StartedAt,
 			Tab:      meta.Tab,

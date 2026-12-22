@@ -76,6 +76,11 @@ func (e *Engine) startHostRun(scope models.Scope, workspace, command, tab, lifet
 	run.mu.Lock()
 	run.host = host
 	run.mu.Unlock()
+	// The child is the host's, not ours: record its pid so a card can name the
+	// process this run is (and a later server can show it before adopting).
+	if status, statusErr := host.Status(); statusErr == nil && status.Info.ChildPID > 0 {
+		run.update(func(meta *models.RunMeta) { meta.PID = status.Info.ChildPID })
+	}
 	go func() {
 		defer close(run.done)
 		e.watchHost(scope, context.Background(), run, host)
@@ -216,6 +221,9 @@ func (e *Engine) adopt(dir string, meta models.RunMeta) models.RunMeta {
 	}
 	if e.opts.Alive != nil && status.Info.HostPID > 0 && !e.opts.Alive(status.Info.HostPID) {
 		return meta
+	}
+	if status.Info.ChildPID > 0 {
+		meta.PID = status.Info.ChildPID
 	}
 	e.resumeHostRun(meta, runDir, host)
 	if run := e.runByID(meta.RunID); run != nil {
