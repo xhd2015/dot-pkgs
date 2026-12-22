@@ -53,26 +53,31 @@ func (e *Engine) startHostRun(scope models.Scope, workspace, command, tab, lifet
 		e.opts.OnStart(scope)
 	}
 	_ = writeJSONFile(filepath.Join(dir, "meta.json"), run.meta)
+	// Spawn and attach before returning: a caller that stops or detaches the run
+	// right after starting it must find the host that holds its pty.
+	if err := e.opts.SpawnHost(dir); err != nil {
+		e.settleHostFailure(scope, run, err)
+		close(run.done)
+		return nil, internalErr(err.Error())
+	}
+	host, err := e.waitHost(dir)
+	if err != nil {
+		// The child may have ended before the socket answered: the record it
+		// left is the truth, not the failed dial.
+		if exit, exitErr := readHostExit(dir); exitErr == nil {
+			e.settleFromExit(scope, run, exit)
+			close(run.done)
+			return run, nil
+		}
+		e.settleHostFailure(scope, run, err)
+		close(run.done)
+		return nil, internalErr(err.Error())
+	}
+	run.mu.Lock()
+	run.host = host
+	run.mu.Unlock()
 	go func() {
 		defer close(run.done)
-		if err := e.opts.SpawnHost(dir); err != nil {
-			e.settleHostFailure(scope, run, err)
-			return
-		}
-		host, err := e.waitHost(dir)
-		if err != nil {
-			// The child may have ended before the socket answered: the record
-			// it left is the truth, not the failed dial.
-			if exit, exitErr := readHostExit(dir); exitErr == nil {
-				e.settleFromExit(scope, run, exit)
-				return
-			}
-			e.settleHostFailure(scope, run, err)
-			return
-		}
-		run.mu.Lock()
-		run.host = host
-		run.mu.Unlock()
 		e.watchHost(scope, context.Background(), run, host)
 	}()
 	return run, nil
@@ -306,11 +311,15 @@ func (e *Engine) SetLifetime(ctx context.Context, target models.Target, runID, l
 	if meta.Status != cmdtypes.RunStatusRunning {
 		return models.RunMeta{}, conflict("a finished run keeps the lifetime it ran with")
 	}
-	if value == LifetimeDetached && meta.Lifetime != LifetimeDetached {
-		return models.RunMeta{}, conflict("this command runs inside Eluc; detach applies to the next command")
-	}
-	if value == LifetimeDetached && e.opts.SpawnHost == nil {
-		return models.RunMeta{}, conflict("detached runs need a host process, which this server does not have")
+	if value == LifetimeDetached {
+		run.mu.Lock()
+		host := run.host
+		run.mu.Unlock()
+		if host == nil {
+			// No host: the pty is this process's, and leaving it behind is not
+			// something a flag can change after the fact.
+			return models.RunMeta{}, conflict("this command runs inside Eluc; detach applies to the next command")
+		}
 	}
 	return run.update(func(m *models.RunMeta) { m.Lifetime = value }), nil
 }

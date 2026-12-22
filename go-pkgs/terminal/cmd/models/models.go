@@ -68,9 +68,14 @@ type CatalogItem struct {
 	ExitCode int             `json:"exitCode,omitempty"`
 	At       string          `json:"at,omitempty"`
 	Tab      string          `json:"tab,omitempty"`
-	LastUsed string          `json:"lastUsed,omitempty"`
-	Score    int             `json:"score,omitempty"`
-	Spans    []Span          `json:"spans,omitempty"`
+	// Lifetime, Adopted and PID describe the run behind a recent row, so the
+	// card can show and change the lifetime the run actually has.
+	Lifetime string `json:"lifetime,omitempty"`
+	Adopted  bool   `json:"adopted,omitempty"`
+	PID      int    `json:"pid,omitempty"`
+	LastUsed string `json:"lastUsed,omitempty"`
+	Score    int    `json:"score,omitempty"`
+	Spans    []Span `json:"spans,omitempty"`
 }
 
 // Catalog is the palette's server-side half.

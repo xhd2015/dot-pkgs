@@ -9,7 +9,7 @@ import { cmdTtyAttachable, cmdTtyFieldType, cmdTtyInterrupt, cmdTtyLine, cmdTtyP
 import type { CmdText } from './cmdText.ts';
 
 /** One Cmd execution: command header, copy, optional stop, tty input, collapsible log. */
-export function CmdRun({ run, index, open, log, live, error, wrap, stopping, ttyInput, cmdRef, client, terminalUrl, renderTerminal, text, onToggle, onWrap, onUse, onStop }: {
+export function CmdRun({ run, index, open, log, live, error, wrap, stopping, ttyInput, cmdRef, client, terminalUrl, renderTerminal, text, onToggle, onWrap, onUse, onStop, onLifetime }: {
     run: CmdPaletteItem;
     index: number;
     open: boolean;
@@ -29,6 +29,8 @@ export function CmdRun({ run, index, open, log, live, error, wrap, stopping, tty
     onWrap: (wrap: boolean) => void;
     onUse: () => void;
     onStop?: () => void;
+    /** Change how long this run may live while it is still running. */
+    onLifetime?: (next: 'attached' | 'detached') => void;
 }) {
     const runId = run.runId || '';
     const canInput = cmdTtyAttachable(runId, ttyInput, live);
@@ -111,6 +113,12 @@ export function CmdRun({ run, index, open, log, live, error, wrap, stopping, tty
                     {text.wrapLines}
                 </label> : null}
                 <span className="dotcmd-runacts">
+                    {run.lifetime ? <CmdButton className={`dotcmd-lifetime${run.lifetime === 'detached' ? ' is-on' : ''}`}
+                        variant="text" icon={run.lifetime === 'detached' ? 'unlink' : 'link'}
+                        disabled={!live || !onLifetime}
+                        aria-label={run.lifetime === 'detached' ? text.detachedBadge : text.attachedBadge}
+                        aria-pressed={run.lifetime === 'detached'} title={text.detachedTitle}
+                        onClick={() => onLifetime?.(run.lifetime === 'detached' ? 'attached' : 'detached')} /> : null}
                     {canInput ? <CmdButton className={`dotcmd-terminalbtn${terminalOpen ? ' is-on' : ''}`}
                         variant="text" icon="terminal" aria-label={text.terminalMode} aria-pressed={terminalOpen} onClick={toggleTerminal} /> : null}
                     {canInput ? <CmdButton className={`dotcmd-inputbtn${showInput ? ' is-on' : ''}`}
@@ -119,6 +127,9 @@ export function CmdRun({ run, index, open, log, live, error, wrap, stopping, tty
                 </span>
             </span>
         </div>
+        {run.adopted ? <div className="dotcmd-runnote" title={text.adoptedNote}>
+            {text.adoptedNote.replace('{pid}', String(run.pid ?? ''))}
+        </div> : null}
         {open ? <div className="dotcmd-runlog">
             <CmdLog log={log} live={live} error={error} wrap={wrap} text={text} />
             {showInput ? <div className="dotcmd-runinput">

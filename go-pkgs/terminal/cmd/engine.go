@@ -200,7 +200,9 @@ func (r *cmdRun) snapshot() models.RunMeta {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	meta := r.meta
-	meta.TtyInput = r.input != nil && r.meta.Status == cmdtypes.RunStatusRunning
+	// A host-backed run takes input over its host's socket, so the pty it holds
+	// is the thing that answers "can this run be typed into".
+	meta.TtyInput = (r.input != nil || r.host != nil) && r.meta.Status == cmdtypes.RunStatusRunning
 	return meta
 }
 
@@ -283,7 +285,10 @@ func exitCode(err error) (int, bool) {
 // startCmdRun spawns the command and returns as soon as it is running; the
 // client follows the log from cursor 0.
 func (e *Engine) startCmdRun(scope models.Scope, workspace, command, tab, lifetime string) (*cmdRun, error) {
-	if lifetime == LifetimeDetached {
+	if e.opts.SpawnHost != nil {
+		// One execution path: every run gets a host, and the lifetime only says
+		// who stops it. A run that started attached can then be detached while
+		// it is still running — the pty was never this process's to lose.
 		return e.startHostRun(scope, workspace, command, tab, lifetime)
 	}
 	contentDir, err := e.scopeDir(scope)
@@ -400,7 +405,9 @@ func (e *Engine) stopCmdRun(run *cmdRun) {
 		_ = host.Stop()
 		return
 	}
-	run.cancel()
+	if run.cancel != nil {
+		run.cancel()
+	}
 }
 
 func (e *Engine) waitCmdRun(ctx context.Context, run *cmdRun) {

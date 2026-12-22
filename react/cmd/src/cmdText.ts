@@ -18,6 +18,8 @@ export type CmdText = {
     attachedBadge: string;
     detachedBadge: string;
     detachedTitle: string;
+    /** Shown on a run this server adopted: {pid} is the process it found running. */
+    adoptedNote: string;
     run: string;
     stop: string;
     wrapLines: string;
@@ -64,6 +66,7 @@ export const defaultCmdText: CmdText = {
     attachedBadge: 'attached',
     detachedBadge: 'detached',
     detachedTitle: 'Keep running after Eluc exits',
+    adoptedNote: 'started by a previous Eluc · pid {pid}',
     typeCommandEmpty: 'Type a command to run it here',
     run: 'Run',
     stop: 'Stop',

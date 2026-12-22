@@ -21,6 +21,11 @@ export type CmdPaletteItem = {
     spans?: { text: string; matched: boolean }[];
     /** The newest moment the command was used (run or shell history). */
     lastUsed?: string;
+    /** The run's lifetime, for the toggle on its card. */
+    lifetime?: string;
+    /** True when this server adopted the run from a previous server's host. */
+    adopted?: boolean;
+    pid?: number;
 };
 
 /**
@@ -364,6 +369,9 @@ export function cmdItemOfSuggest(item: CmdCatalogItem): CmdPaletteItem {
         exitCode: item.exitCode,
         spans: item.spans,
         lastUsed: item.lastUsed,
+        lifetime: item.lifetime,
+        adopted: item.adopted,
+        pid: item.pid,
     };
 }
 
@@ -375,5 +383,8 @@ export function cmdItemOfRun(meta: CmdRunMeta): CmdPaletteItem {
         runId: meta.runId,
         status: meta.status,
         exitCode: meta.exitCode,
+        lifetime: meta.lifetime,
+        adopted: meta.adopted,
+        pid: meta.pid,
     };
 }

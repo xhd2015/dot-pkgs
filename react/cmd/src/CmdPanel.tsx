@@ -418,6 +418,16 @@ export function CmdPanel({ runner, sessionId, internalSessionId, dir, active, ta
         }
     }
 
+    async function flipLifetime(runId: string, lifetime: 'attached' | 'detached') {
+        if (!client.setLifetime) return;
+        try {
+            await client.setLifetime({ ...ref, runId, lifetime });
+            setCatalogReload((n) => n + 1);
+        } catch (err) {
+            setLogErrors((current) => ({ ...current, [runId]: (err as Error)?.message || t.startFailed }));
+        }
+    }
+
     return <div hidden={!active} className={`dotcmd${className ? ` ${className}` : ''}`}>
         <div className="dotcmd-stream" ref={streamRef}>
             {runs.length ? <div className="dotcmd-stream-head">
@@ -440,7 +450,8 @@ export function CmdPanel({ runner, sessionId, internalSessionId, dir, active, ta
                     stopping={!!stopping[id]} onToggle={() => setOpenKey(open ? '' : run.key)}
                     onWrap={(wrap) => { setWrapLines(wrap); writeCmdLogWrap(wrap, wrapStorageKey); }}
                     onUse={() => { setQuery(run.command); setPicked(0); setHistoryIndex(-1); }}
-                    onStop={live && id ? () => { void stop(id); } : undefined} />;
+                    onStop={live && id ? () => { void stop(id); } : undefined}
+                    onLifetime={live && id && run.lifetime ? (next) => { void flipLifetime(id, next); } : undefined} />;
             })}
             {!runs.length ? <div className="dotcmd-empty">{catalogError ?? t.typeCommandEmpty}</div> : null}
         </div>

@@ -52,6 +52,10 @@ export type CmdCatalogItem = {
     /** The newest moment the command was used, from a run or the shell history. */
     lastUsed?: string;
     tab?: string;
+    /** How long the run behind this row may live, and whether this server adopted it. */
+    lifetime?: string;
+    adopted?: boolean;
+    pid?: number;
     /** Match score that ordered the row, and the runes that produced it. */
     score?: number;
     spans?: { text: string; matched: boolean }[];

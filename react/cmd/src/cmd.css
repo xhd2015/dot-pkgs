@@ -277,6 +277,14 @@
     display: none;
 }
 
+/* A run this server adopted: the note under its command says whose it was. */
+.dotcmd-runnote {
+    padding: 0 10px 8px;
+    color: rgba(0, 0, 0, .45);
+    font-size: 11px;
+    line-height: 1.4;
+}
+
 /* Terminal mode: one run's live pty, full pane, above the transcript and the
    composer. The frame is the same positioned box TerminalView fills in the
    Terminal tab, so the xterm surface and its key picker are shared. */

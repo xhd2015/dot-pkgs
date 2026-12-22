@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"strings"
 	"testing"
 	"time"
 
@@ -12,9 +11,9 @@ import (
 	cmdtypes "github.com/xhd2015/dot-pkgs/go-pkgs/terminal/cmd/types"
 )
 
-// hostEngine builds an engine whose detached runs go to a host that runs in
-// this process: the pty run comes from the test's own answer, so nothing about
-// the machine is involved.
+// hostEngine builds an engine whose runs go to a host that runs in this
+// process: the pty run comes from the test's own answer, so nothing about the
+// machine is involved.
 func hostEngine(t *testing.T, run RunFunc, dataDir, workspace string) *Engine {
 	t.Helper()
 	return New(Options{
@@ -118,8 +117,8 @@ func TestDetachedRunOutlivesTheEngineAndIsAdopted(t *testing.T) {
 	close(release)
 }
 
-// TestAttachedRunDiesWithTheEngine is the other half: an attached run's host is
-// not what keeps it alive, the engine's shutdown is.
+// TestAttachedRunDiesWithTheEngine is the other half: an attached run is the
+// engine's, and its shutdown is what ends it.
 func TestAttachedRunDiesWithTheEngine(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
@@ -151,9 +150,9 @@ func TestAttachedRunDiesWithTheEngine(t *testing.T) {
 	}
 }
 
-// TestLifetimeFlipOnlyGoesOneWay: a detached run can be made attached; a run
-// that already holds its pty in this process cannot be handed over.
-func TestLifetimeFlipOnlyGoesOneWay(t *testing.T) {
+// TestLifetimeFlipsBothWaysWhileTheRunIsLive: a running command can be handed
+// over to its host at any point — the pty never belonged to this process.
+func TestLifetimeFlipsBothWaysWhileTheRunIsLive(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	run := func(ctx context.Context, spec RunSpec) error {
@@ -163,26 +162,45 @@ func TestLifetimeFlipOnlyGoesOneWay(t *testing.T) {
 		}
 		return nil
 	}
-	e := hostEngine(t, run, t.TempDir(), t.TempDir())
+	dataDir, workspace := t.TempDir(), t.TempDir()
+	e := hostEngine(t, run, dataDir, workspace)
 
 	attached, err := e.Start(context.Background(), models.Target{SessionID: 1}, "long", "", "cmd:1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.SetLifetime(context.Background(), models.Target{SessionID: 1}, attached.RunID, LifetimeDetached); err == nil {
-		t.Fatalf("attached run accepted a detach")
-	}
-
-	detached, err := e.StartWithLifetime(context.Background(), models.Target{SessionID: 1}, "long", "", "cmd:1", LifetimeDetached)
+	detached, err := e.SetLifetime(context.Background(), models.Target{SessionID: 1}, attached.RunID, LifetimeDetached)
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated, err := e.SetLifetime(context.Background(), models.Target{SessionID: 1}, detached.RunID, LifetimeAttached)
+	if detached.Lifetime != LifetimeDetached {
+		t.Fatalf("lifetime = %q", detached.Lifetime)
+	}
+	// Detached now: this server leaving must not stop it.
+	e.Shutdown(context.Background())
+	after, err := e.Read(context.Background(), models.Target{SessionID: 1}, attached.RunID, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.Lifetime != LifetimeAttached {
-		t.Fatalf("lifetime = %q", updated.Lifetime)
+	if after.Status != cmdtypes.RunStatusRunning {
+		t.Fatalf("detached run stopped with the server: %s", after.Status)
+	}
+	// Back to attached: the next shutdown does stop it.
+	next := hostEngine(t, run, dataDir, workspace)
+	back, err := next.SetLifetime(context.Background(), models.Target{SessionID: 1}, attached.RunID, LifetimeAttached)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back.Lifetime != LifetimeAttached {
+		t.Fatalf("lifetime = %q", back.Lifetime)
+	}
+	next.Shutdown(context.Background())
+	chunk, err := next.Read(context.Background(), models.Target{SessionID: 1}, attached.RunID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chunk.Status == cmdtypes.RunStatusRunning {
+		t.Fatalf("attached run survived shutdown")
 	}
 }
 
@@ -205,17 +223,10 @@ func TestDetachedRunKeepsItsExitRecord(t *testing.T) {
 	}
 	waitStatus(t, first, meta.RunID, cmdtypes.RunStatusRunning)
 	close(release)
-	// The host writes exit.json when its child ends; wait for the run to settle.
 	waitStatus(t, first, meta.RunID, cmdtypes.RunStatusExited)
 
-	dir, _ := first.scopeDir(models.Scope{Key: SessionKey("dsh", "s1")})
-	dbgMeta, _ := readCmdMeta(dir, meta.RunID)
-	t.Logf("DBG after first exited: %+v", dbgMeta)
 	second := hostEngine(t, run, dataDir, workspace)
 	chunk := waitStatus(t, second, meta.RunID, cmdtypes.RunStatusExited)
-	if !strings.Contains(chunk.Chunk, "") {
-		t.Fatalf("chunk = %q", chunk.Chunk)
-	}
 	if chunk.Status != cmdtypes.RunStatusExited {
 		t.Fatalf("status = %s", chunk.Status)
 	}

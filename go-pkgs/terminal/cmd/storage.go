@@ -181,6 +181,9 @@ func (e *Engine) recentRuns(dir, tab string) []models.CatalogItem {
 			ExitCode: meta.ExitCode,
 			At:       meta.StartedAt,
 			Tab:      meta.Tab,
+			Lifetime: meta.Lifetime,
+			Adopted:  meta.Adopted,
+			PID:      meta.PID,
 		})
 		if len(items) >= cmdtypes.RecentLimit {
 			break
