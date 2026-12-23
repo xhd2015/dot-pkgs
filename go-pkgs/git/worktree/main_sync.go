@@ -172,16 +172,16 @@ func planMainSync(mainRepo string, policy MainSyncPolicy) (MainSyncResult, error
 	fetch := PlannedCommand{Dir: mainRepo, Args: []string{"fetch", remote, remoteBranch}, Done: true}
 	timeout := policy.Timeout()
 	if err := runFetchBounded(mainRepo, remote, remoteBranch, timeout); err != nil {
-		reason := fetchFailureError(err, remote, remoteBranch, timeout, policy.FetchFailure == FetchFail)
+		reason := fetchFailureReason(err, remote, remoteBranch, timeout)
 		if policy.FetchFailure == FetchFail {
-			return result, fmt.Errorf("main-sync: %w", reason)
+			return result, &FetchError{Reason: reason}
 		}
 		result.Commands = []PlannedCommand{fetch}
 		result.Outcome = MainSyncSkippedError
 		if isTimeout(err) {
 			result.Outcome = MainSyncSkippedTimeout
 		}
-		result.Warning = fmt.Sprintf("main-sync skipped: %v; landing on the local tracking ref", reason)
+		result.Warning = fmt.Sprintf("main-sync skipped: %s; landing on the local tracking ref", reason)
 		return result, nil
 	}
 
@@ -212,19 +212,29 @@ func planMainSync(mainRepo string, policy MainSyncPolicy) (MainSyncResult, error
 	return result, nil
 }
 
-// fetchFailureError shapes one sentence for both the warning and the fatal
-// error, so the two never drift. The fatal form names the flag that raises the
-// budget; the advisory form does not, because the land did not stop.
-func fetchFailureError(err error, remote, branch string, timeout time.Duration, fatal bool) error {
+// FetchError is the fatal failure of a fetch the caller required (FetchFail).
+//
+// Error() is the sentence a CLI prints: it names --fetch-timeout, the flag that
+// raises the budget. A caller whose reader cannot pass a flag (a web UI, a
+// pipeline warning) reads Reason, which is the same fact without that advice.
+// Both forms come from one reason string so the two never drift.
+type FetchError struct {
+	Reason string
+}
+
+func (e *FetchError) Error() string {
+	return fmt.Sprintf("main-sync: %s; raise it with --fetch-timeout <duration>, or check your network/proxy", e.Reason)
+}
+
+// fetchFailureReason shapes the one clause both the warning and FetchError use:
+// "git fetch <remote> <branch> failed", or with the elapsed budget when the
+// fetch timed out.
+func fetchFailureReason(err error, remote, branch string, timeout time.Duration) string {
 	reason := "failed"
 	if isTimeout(err) {
 		reason = fmt.Sprintf("timed out after %s", timeout)
 	}
-	base := fmt.Sprintf("git fetch %s %s %s", remote, branch, reason)
-	if !fatal {
-		return fmt.Errorf("%s", base)
-	}
-	return fmt.Errorf("%s; raise it with --fetch-timeout <duration>, or check your network/proxy", base)
+	return fmt.Sprintf("git fetch %s %s %s", remote, branch, reason)
 }
 
 // isTimeout reports whether err is a deadline exceeded, from either the context
