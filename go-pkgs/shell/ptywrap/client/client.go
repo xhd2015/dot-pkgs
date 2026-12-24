@@ -2,20 +2,48 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+
+	"github.com/gorilla/websocket"
 )
 
 // Client talks to a ptywrap daemon over HTTP.
 type Client struct {
-	BaseURL      string
-	AuthToken    string
+	BaseURL   string
+	AuthToken string
+	// DialContext, when non-nil, replaces how this client reaches BaseURL: the
+	// JSON calls and the WebSocket dials of Attach/RunExec both dial through
+	// it. A host that reaches its server through a tunnel sets it so a pty
+	// session rides the same seam as every other request; nil dials directly.
+	DialContext  func(ctx context.Context, network, addr string) (net.Conn, error)
 	testSessions []SessionInfo
+}
+
+// httpClient returns the client for the JSON session calls: the default one
+// when dialling directly, one whose transport dials through DialContext when set.
+func (c *Client) httpClient() *http.Client {
+	if c.DialContext == nil {
+		return http.DefaultClient
+	}
+	return &http.Client{Transport: &http.Transport{DialContext: c.DialContext}}
+}
+
+// wsDialer returns the WebSocket dialer for Attach/RunExec, dialling through
+// DialContext when set.
+func (c *Client) wsDialer() *websocket.Dialer {
+	d := *websocket.DefaultDialer
+	if c.DialContext != nil {
+		d.NetDialContext = c.DialContext
+	}
+	return &d
 }
 
 // NewClient creates a client for the daemon at baseURL (e.g. http://127.0.0.1:7681).
@@ -90,7 +118,7 @@ func (c *Client) Create(command []string, cwd, name string) (*SessionInfo, error
 	}
 	req.Header.Set("Content-Type", "application/json")
 	c.applyAuth(req)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, daemonConnError(err)
 	}
@@ -112,7 +140,7 @@ func (c *Client) Delete(id string) error {
 		return err
 	}
 	c.applyAuth(req)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return daemonConnError(err)
 	}
@@ -132,7 +160,7 @@ func (c *Client) Rename(id, name string) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	c.applyAuth(req)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return daemonConnError(err)
 	}
@@ -155,7 +183,7 @@ func (c *Client) getJSON(path string, out any) error {
 		return err
 	}
 	c.applyAuth(req)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return daemonConnError(err)
 	}

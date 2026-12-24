@@ -107,7 +107,7 @@ func AttachWithIO(c *Client, opts ConnectOptions, stdin io.Reader, stdout io.Wri
 		header.Set("Authorization", "Bearer "+token)
 	}
 
-	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, header)
+	conn, resp, err := c.wsDialer().Dial(wsURL, header)
 	if err != nil {
 		return AttachResult{}, terminalDialError(err, resp)
 	}
