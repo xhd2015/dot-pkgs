@@ -34,6 +34,11 @@ type SyncEvent struct {
 	Path string
 	// Moved is how many commits moved, for a completed step.
 	Moved int
+	// Rebased marks a distribute that reached the worktree by rebasing it onto
+	// main instead of a plain fast-forward: the branch was behind in content
+	// while diverged by history (main's own commits had been rewritten), so
+	// every commit it carried was already applied on main's side.
+	Rebased bool
 	// SkipReason is set when the step was declined, e.g. "diverged from main".
 	SkipReason string
 	// Hint is a parenthesised follow-up for a skip, or empty.
@@ -147,8 +152,17 @@ func syncPass1(
 			// Identical, or the worktree is behind: pass 1 has nothing to take.
 			continue
 		case git.BranchRelationDiverged:
+			// A worktree that only carries commits already applied on main (main
+			// was rewritten by an upstream rebase) has nothing to harvest either;
+			// pass 2 distributes it like a behind worktree.
+			adopt, err := RebaseSyncable(mainRepo, mainTipRef, entry.Branch)
+			if err != nil {
+				return err
+			}
+			if adopt {
+				continue
+			}
 			ev.SkipReason = "diverged from main"
-			ev.Hint = DivergedAdoptHint(mainRepo, mainTipRef, entry.Branch)
 			skip(key, ev)
 			continue
 		case git.BranchRelationAIsAncestorOfB:
@@ -213,16 +227,27 @@ func syncPass2(
 		if err != nil {
 			return err
 		}
+		adopt := false
 		switch cmp.Relation {
 		case git.BranchRelationSame, git.BranchRelationAIsAncestorOfB:
 			// Identical, or the worktree is still ahead: pass 2 has nothing to
 			// distribute.
 			continue
 		case git.BranchRelationDiverged:
-			ev.SkipReason = "diverged from main"
-			ev.Hint = DivergedAdoptHint(mainRepo, mainTipRef, entry.Branch)
-			skip(key, ev)
-			continue
+			// Main was rewritten (fetch + rebase onto its upstream) and this
+			// worktree only carries commits main already has by patch: it is
+			// behind in content, not a real divergence, so rebase it onto main.
+			// A worktree with a patch of its own stays a skip.
+			ok, syncErr := RebaseSyncable(mainRepo, mainTipRef, entry.Branch)
+			if syncErr != nil {
+				return syncErr
+			}
+			if !ok {
+				ev.SkipReason = "diverged from main"
+				skip(key, ev)
+				continue
+			}
+			adopt = true
 		case git.BranchRelationBIsAncestorOfA:
 			// The worktree is an ancestor of main: strictly behind, distributable.
 		default:
@@ -237,9 +262,22 @@ func syncPass2(
 
 		ev.Moved = cmp.CommitsAheadA
 		if !opts.DryRun {
-			if err := runGit(entry.Path, "merge", "--ff-only", "--quiet", mainBranch); err != nil {
+			if adopt {
+				if err := rebaseSyncAdopt(entry.Path, mainTipRef); err != nil {
+					// A rebase that could not finish must not leave the working
+					// tree parked mid-operation: abort and report the decline.
+					_ = runGit(entry.Path, "rebase", "--abort")
+					ev.Moved = 0
+					ev.SkipReason = "diverged from main"
+					skip(key, ev)
+					continue
+				}
+			} else if err := runGit(entry.Path, "merge", "--ff-only", "--quiet", mainBranch); err != nil {
 				return fmt.Errorf("git merge --ff-only %s: %w", mainBranch, err)
 			}
+		}
+		if adopt {
+			ev.Rebased = true
 		}
 		summary.IntoWT++
 		emit(ev)
@@ -254,24 +292,40 @@ func syncEntryKey(e Entry) string {
 	return e.Branch
 }
 
-// DivergedAdoptHint returns a trailing note for a diverged-branch skip when the
-// branch contributes no patch of its own — every commit it carries is already
-// in main under a different hash. That happens after an upstream rebase moved
-// main's commits: the branch's content is identical to main's, but the hashes
-// differ, so plain FF sync sees divergence.
+// RebaseSyncable reports whether branch is behind mainTipRef in content even
+// though the two diverge by history: every non-merge commit mainTipRef..branch
+// is patch-identical to one on mainTipRef, and the branch contributes no merge
+// commit of its own. Rebasing branch onto mainTipRef then applies zero commits
+// — no conflict, no lost change.
 //
-// The note names the one command that fixes it. Adopting main's history is
-// still the user's decision, so nothing here rewrites the branch.
-func DivergedAdoptHint(mainRepo, mainTipRef, branch string) string {
+// That is the shape a main rewrite leaves behind: MainSync replays main's own
+// commits onto its upstream under new hashes, so worktrees that had been
+// fast-forwarded to the old main tip no longer share an ancestor with main
+// even though every patch they carry is already applied there.
+func RebaseSyncable(mainRepo, mainTipRef, branch string) (bool, error) {
 	out, err := runGitOutput(mainRepo, "rev-list", "--right-only", "--cherry-pick", "--no-merges", "--count", mainTipRef+"..."+branch)
 	if err != nil {
-		return ""
+		return false, fmt.Errorf("git rev-list --cherry-pick %s...%s: %w", mainTipRef, branch, err)
 	}
 	if strings.TrimSpace(out) != "0" {
-		// The branch has patches of its own: adoption would drop them.
-		return ""
+		// The branch has a patch of its own: rebasing onto main would keep it
+		// as new work (ahead), not a sync, and adopting main would drop it.
+		return false, nil
 	}
-	return " (patch-identical to main; run `wrk --merge-back` in it to adopt main's history)"
+	// --cherry-pick ignores merges and --no-merges hid them: a merge commit of
+	// its own can carry content neither side's non-merge patches describe.
+	merges, err := runGitOutput(mainRepo, "rev-list", "--right-only", "--merges", "--count", mainTipRef+"..."+branch)
+	if err != nil {
+		return false, fmt.Errorf("git rev-list --merges %s...%s: %w", mainTipRef, branch, err)
+	}
+	return strings.TrimSpace(merges) == "0", nil
+}
+
+// rebaseSyncAdopt replays branch onto mainTipRef in its worktree. Every commit
+// is already applied (RebaseSyncable was true), so git skips them and the branch
+// lands on main's tip; a failure is the caller's cue to abort and skip.
+func rebaseSyncAdopt(worktreePath, mainTipRef string) error {
+	return runGit(worktreePath, "rebase", "--quiet", mainTipRef)
 }
 
 // findFirstWipInRange walks main..branch oldest-first and returns the first WIP
