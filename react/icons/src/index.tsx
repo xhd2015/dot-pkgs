@@ -1,11 +1,12 @@
 import type { ReactNode } from 'react';
 import { BraveIcon, ChromeIcon, FirefoxIcon, OperaIcon, SafariIcon } from './browsers';
-import { CodexIcon, CommandCodeIcon, DshIcon, EdgeIcon, GrokIcon } from './marks';
+import { ClaudeCodeIcon, CodexIcon, CommandCodeIcon, DshIcon, EdgeIcon, GrokIcon } from './marks';
 
-export { BraveIcon, ChromeIcon, CodexIcon, CommandCodeIcon, DshIcon, EdgeIcon, FirefoxIcon, GrokIcon, OperaIcon, SafariIcon };
+export { BraveIcon, ChromeIcon, ClaudeCodeIcon, CodexIcon, CommandCodeIcon, DshIcon, EdgeIcon, FirefoxIcon, GrokIcon, OperaIcon, SafariIcon };
 
 export function RunnerIcon({ id, size = 16 }: { id: string; size?: number }): ReactNode {
-    switch (id) {
+    const kind = (id ?? '').split('@')[0].toLowerCase();
+    switch (kind) {
         case 'dsh':
             return <DshIcon size={size} />;
         case 'grok':
@@ -14,6 +15,9 @@ export function RunnerIcon({ id, size = 16 }: { id: string; size?: number }): Re
             return <CodexIcon size={size} />;
         case 'commandcode':
             return <CommandCodeIcon size={size} />;
+        case 'claude-code':
+        case 'claude':
+            return <ClaudeCodeIcon size={size} />;
         default:
             return null;
     }
