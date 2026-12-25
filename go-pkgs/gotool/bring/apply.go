@@ -1,6 +1,7 @@
 package bring
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -46,15 +47,15 @@ type Result struct {
 // ExternalPlan is the read-only plan for one external worktree (or an existing
 // worktree chosen for reuse).
 type ExternalPlan struct {
-	ConsumerTop string
-	DepPath     string
-	DepMain     string
-	DepBranch   string
-	DepSource   string
+	ConsumerTop  string
+	DepPath      string
+	DepMain      string
+	DepBranch    string
+	DepSource    string
 	ExternalPath string
-	Branch      string
-	Reused      bool
-	ReusedPaths []string
+	Branch       string
+	Reused       bool
+	ReusedPaths  []string
 }
 
 // PlanExternal resolves the external worktree location and branch for depPath
@@ -144,9 +145,25 @@ func EnsureExternal(consumerTop, depPath string) (ExternalPlan, error) {
 	if plan.Branch == "" {
 		return ExternalPlan{}, fmt.Errorf("internal: planned new external path without branch: %s", plan.ExternalPath)
 	}
-	cmd := exec.Command("git", "-C", plan.DepMain, "worktree", "add", "-b", plan.Branch, plan.ExternalPath, plan.DepBranch)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return ExternalPlan{}, fmt.Errorf("git worktree add for %s: %w: %s", filepath.Base(plan.DepMain), err, strings.TrimSpace(string(out)))
+	var output strings.Builder
+	result, err := worktree.Ensure(context.Background(), worktree.EnsureOptions{
+		Repo:       plan.DepMain,
+		Path:       plan.ExternalPath,
+		Branch:     plan.Branch,
+		StartPoint: plan.DepBranch,
+		Mode:       worktree.EnsureReuse,
+		Output:     &output,
+	})
+	if err != nil {
+		if out := strings.TrimSpace(output.String()); out != "" {
+			return ExternalPlan{}, fmt.Errorf("git worktree add for %s: %w: %s", filepath.Base(plan.DepMain), err, out)
+		}
+		return ExternalPlan{}, fmt.Errorf("git worktree add for %s: %w", filepath.Base(plan.DepMain), err)
+	}
+	if result.Outcome == worktree.EnsureOutcomeReused {
+		plan.Reused = true
+		plan.ReusedPaths = []string{result.Entry.Path}
+		plan.ExternalPath = result.Entry.Path
 	}
 	return plan, nil
 }

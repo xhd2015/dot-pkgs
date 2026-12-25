@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xhd2015/dot-pkgs/go-pkgs/gotool/bring"
@@ -187,5 +188,142 @@ func TestApplyNoDepSkipsReplace(t *testing.T) {
 	modAfter, _ := os.ReadFile(filepath.Join(consumer, "go.mod"))
 	if string(modBefore) != string(modAfter) {
 		t.Fatal("NoDep changed go.mod")
+	}
+}
+
+func TestEnsureExternalCreatesAndReuses(t *testing.T) {
+	t.Setenv("WRK_DATE", "2026-01-02")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer := filepath.Join(root, "consumer")
+	dep := filepath.Join(root, "lib")
+	initRepo(t, consumer, "module example.com/app\n\ngo 1.21\n")
+	initRepo(t, dep, "module example.com/lib\n\ngo 1.21\n")
+
+	first, err := bring.EnsureExternal(consumer, dep)
+	if err != nil {
+		t.Fatalf("first EnsureExternal: %v", err)
+	}
+	if first.Reused {
+		t.Fatalf("first plan unexpectedly reused: %+v", first)
+	}
+	if first.ExternalPath != filepath.Join(consumer, "external", "lib") {
+		t.Fatalf("first path = %q", first.ExternalPath)
+	}
+	if _, err := os.Stat(filepath.Join(first.ExternalPath, "go.mod")); err != nil {
+		t.Fatalf("external worktree missing: %v", err)
+	}
+
+	second, err := bring.EnsureExternal(consumer, dep)
+	if err != nil {
+		t.Fatalf("second EnsureExternal: %v", err)
+	}
+	if !second.Reused || second.ExternalPath != first.ExternalPath {
+		t.Fatalf("second plan = %+v, want reuse of %s", second, first.ExternalPath)
+	}
+}
+
+func TestEnsureExternalSkipsUnregisteredPathAndPreservesIt(t *testing.T) {
+	t.Setenv("WRK_DATE", "2026-01-02")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer := filepath.Join(root, "consumer")
+	dep := filepath.Join(root, "lib")
+	initRepo(t, consumer, "module example.com/app\n\ngo 1.21\n")
+	initRepo(t, dep, "module example.com/lib\n\ngo 1.21\n")
+	occupied := filepath.Join(consumer, "external", "lib")
+	marker := filepath.Join(occupied, "sentinel.txt")
+	writeFile(t, marker, "keep")
+
+	plan, err := bring.EnsureExternal(consumer, dep)
+	if err != nil {
+		t.Fatalf("EnsureExternal: %v", err)
+	}
+	if plan.ExternalPath != filepath.Join(consumer, "external", "lib-1") {
+		t.Fatalf("ExternalPath = %q, want skipped suffix", plan.ExternalPath)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "keep" {
+		t.Fatalf("occupied dir changed: %q, err=%v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(plan.ExternalPath, "go.mod")); err != nil {
+		t.Fatalf("new external worktree missing: %v", err)
+	}
+}
+
+func TestEnsureExternalDoesNotHijackExistingAutoBranch(t *testing.T) {
+	t.Setenv("WRK_DATE", "2026-01-02")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer := filepath.Join(root, "consumer")
+	dep := filepath.Join(root, "lib")
+	initRepo(t, consumer, "module example.com/app\n\ngo 1.21\n")
+	initRepo(t, dep, "module example.com/lib\n\ngo 1.21\n")
+	depBranch := git(t, dep, "branch", "--show-current")
+	preferred := depBranch + "-2026-01-02"
+	git(t, dep, "branch", preferred)
+	before := git(t, dep, "rev-parse", "refs/heads/"+preferred)
+
+	plan, err := bring.EnsureExternal(consumer, dep)
+	if err != nil {
+		t.Fatalf("EnsureExternal: %v", err)
+	}
+	if plan.Branch != preferred+"-1" {
+		t.Fatalf("Branch = %q, want %q", plan.Branch, preferred+"-1")
+	}
+	if after := git(t, dep, "rev-parse", "refs/heads/"+preferred); after != before {
+		t.Fatalf("existing branch moved: %s -> %s", before, after)
+	}
+	if active := git(t, plan.ExternalPath, "branch", "--show-current"); active != preferred+"-1" {
+		t.Fatalf("worktree branch = %q, want %q", active, preferred+"-1")
+	}
+}
+
+func TestEnsureExternalConcurrentCallersConverge(t *testing.T) {
+	t.Setenv("WRK_DATE", "2026-01-02")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer := filepath.Join(root, "consumer")
+	dep := filepath.Join(root, "lib")
+	initRepo(t, consumer, "module example.com/app\n\ngo 1.21\n")
+	initRepo(t, dep, "module example.com/lib\n\ngo 1.21\n")
+	writeFile(t, filepath.Join(consumer, ".gitignore"), "/external\n")
+
+	const callers = 4
+	plans := make([]bring.ExternalPlan, callers)
+	errs := make([]error, callers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			plans[i], errs[i] = bring.EnsureExternal(consumer, dep)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i := 0; i < callers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("caller %d: %v", i, errs[i])
+		}
+		if plans[i].ExternalPath != plans[0].ExternalPath {
+			t.Fatalf("caller %d path = %q, caller 0 path = %q", i, plans[i].ExternalPath, plans[0].ExternalPath)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(consumer, "external"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "lib" {
+		t.Fatalf("external entries = %v, want one lib worktree", entries)
 	}
 }
