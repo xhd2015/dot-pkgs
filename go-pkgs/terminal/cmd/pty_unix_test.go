@@ -21,10 +21,28 @@ func TestRunPtyExecutesCommand(t *testing.T) {
 		Cols:   80,
 		Stdout: &out,
 	}
-	if err := runPty(context.Background(), spec); err != nil {
+	if err := RunPty(context.Background(), spec); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "hello") {
 		t.Fatalf("output = %q", out.String())
+	}
+}
+
+func TestPtyCRLFKeepsBareCR(t *testing.T) {
+	var out bytes.Buffer
+	w := &ptyCRLF{sink: &out}
+	if _, err := w.Write([]byte("hello\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != "hello\n" {
+		t.Fatalf("ONLCR: %q", got)
+	}
+	out.Reset()
+	if _, err := w.Write([]byte("-\r\\\r|")); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != "-\r\\\r|" {
+		t.Fatalf("bare CR must stay: %q", got)
 	}
 }
