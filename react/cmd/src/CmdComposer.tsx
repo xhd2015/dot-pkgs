@@ -92,9 +92,9 @@ export function CmdComposer({ query, picked, rows, starting, total, candidates, 
         </span> : null}
         <CmdCwd view={cwd} client={client} text={text} onSelect={onCwd} />
         <div className="dotcmd-bar">
-            <CmdButton className={`dotcmd-lifetime${lifetime === 'detached' ? ' is-on' : ''}`} variant="text"
+            <CmdButton className={`dotcmd-lifetime${lifetime === 'attached' ? ' is-primary' : ''}`} variant="text"
                 icon={lifetime === 'detached' ? 'unlink' : 'link'}
-                aria-label={lifetime === 'detached' ? text.detachedBadge : text.attachedBadge}
+                aria-label={text.detachedTitle} aria-pressed={lifetime === 'detached'}
                 title={text.detachedTitle} onClick={onLifetime} />
             <div className={`dotcmd-field${view ? ' is-view' : ''}`}>
                 <span className="dotcmd-slot">

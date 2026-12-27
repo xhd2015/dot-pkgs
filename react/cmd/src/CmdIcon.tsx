@@ -68,11 +68,12 @@ export function CmdIcon({ name, ...props }: { name: CmdIconName } & SVGProps<SVG
             return <svg {...common}><path d="M6 3h8l4 4v14H6zM14 3v4h4" /></svg>;
         case 'external':
             return <svg {...common}><path d="M14 4h6v6M20 4l-9 9M19 14v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg>;
-        // Two links of the same chain: whole means this run is tied to Eluc's
-        // life, cut through means it lives on its own.
+        // Two links of the same chain: interlocked means this run is tied to
+        // Eluc's life; pulled apart into two disconnected closed links means
+        // it lives on its own. No slash: a slash reads as "forbidden".
         case 'link':
             return <svg {...common}><path d="M10.6 13.4a4.6 4.6 0 0 0 6.7.5l1.9-1.9a4.6 4.6 0 0 0-6.5-6.5l-1 1" /><path d="M13.4 10.6a4.6 4.6 0 0 0-6.7-.5l-1.9 1.9a4.6 4.6 0 0 0 6.5 6.5l1-1" /></svg>;
         case 'unlink':
-            return <svg {...common}><path d="M10.6 13.4a4.6 4.6 0 0 0 6.7.5l1.9-1.9a4.6 4.6 0 0 0-6.5-6.5l-1 1" /><path d="M13.4 10.6a4.6 4.6 0 0 0-6.7-.5l-1.9 1.9a4.6 4.6 0 0 0 6.5 6.5l1-1" /><path d="M4.6 19.4 19.4 4.6" /></svg>;
+            return <svg {...common}><g transform="rotate(-45 16.53 7.47)"><rect x="12.43" y="4.87" width="8.2" height="5.2" rx="2.6" /></g><g transform="rotate(-45 7.47 16.53)"><rect x="3.37" y="13.93" width="8.2" height="5.2" rx="2.6" /></g></svg>;
     }
 }

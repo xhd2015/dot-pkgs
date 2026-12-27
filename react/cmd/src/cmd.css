@@ -265,12 +265,13 @@
     color: var(--dotcmd-accent);
 }
 
-/* The lifetime toggle: a whole chain is attached (dies with Eluc), a cut chain
-   is detached (keeps running, and the next server adopts it). */
+/* The lifetime toggle: an interlocked chain is attached (dies with Eluc) and
+   carries the primary colour; two disconnected links is detached (keeps
+   running, and the next server adopts it) and uses no colour. */
 .dotcmd-lifetime {
     flex: none;
 }
-.dotcmd-lifetime.is-on {
+.dotcmd-lifetime.is-primary {
     color: var(--dotcmd-accent);
 }
 .dotcmd-lifetime .dotcmd-btn-label {

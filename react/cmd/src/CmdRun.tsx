@@ -113,10 +113,10 @@ export function CmdRun({ run, index, open, log, live, error, wrap, stopping, tty
                     {text.wrapLines}
                 </label> : null}
                 <span className="dotcmd-runacts">
-                    {run.lifetime ? <CmdButton className={`dotcmd-lifetime${run.lifetime === 'detached' ? ' is-on' : ''}`}
+                    {run.lifetime ? <CmdButton className={`dotcmd-lifetime${run.lifetime === 'attached' ? ' is-primary' : ''}`}
                         variant="text" icon={run.lifetime === 'detached' ? 'unlink' : 'link'}
                         disabled={!live || !onLifetime}
-                        aria-label={run.lifetime === 'detached' ? text.detachedBadge : text.attachedBadge}
+                        aria-label={text.detachedTitle}
                         aria-pressed={run.lifetime === 'detached'} title={text.detachedTitle}
                         onClick={() => onLifetime?.(run.lifetime === 'detached' ? 'attached' : 'detached')} /> : null}
                     {canInput ? <CmdButton className={`dotcmd-terminalbtn${terminalOpen ? ' is-on' : ''}`}
