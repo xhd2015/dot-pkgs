@@ -29,6 +29,10 @@ type Options struct {
 	Now         func() time.Time
 	// UseUnixSocket prevents a surviving connector from targeting a reused TCP
 	// port after this process crashes. ManagedPublisher supports unix origins.
+	// A unix socket origin must use QUIC (the default): cloudflared's HTTP/2
+	// WebSocket path fails with "http: no Host in request URL" for unix
+	// origins. Keep ManagedPublisher.Protocol empty (quic) or set it to quic;
+	// an explicit "http2" override gives up WebSocket support.
 	UseUnixSocket bool
 	// OnChange receives the history after a route is published, stopped, or removed.
 	// It must not publish anything.

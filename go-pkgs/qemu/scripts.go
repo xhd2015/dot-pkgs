@@ -50,6 +50,7 @@ func (c Config) GuestCloudflaredScript() string {
 	s = rewriteAssign(s, "CF_LOG", c.CFLog)
 	s = rewriteAssign(s, "CERT", c.CFCert)
 	s = rewriteAssign(s, "CF_VER", c.CFVersion)
+	s = rewriteAssign(s, "CF_PROTOCOL", c.CFProtocol)
 	s = rewriteAssign(s, "DEFAULT_ORIGIN", c.CFOriginURL)
 	return s
 }
@@ -97,6 +98,9 @@ func (c Config) normalized() Config {
 	}
 	if c.CFVersion == "" {
 		c.CFVersion = d.CFVersion
+	}
+	if c.CFProtocol == "" {
+		c.CFProtocol = d.CFProtocol
 	}
 	if c.Accel == "" {
 		c.Accel = d.Accel

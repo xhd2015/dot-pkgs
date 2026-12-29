@@ -65,9 +65,9 @@ func (h *helper) doStart(origin string) error {
 	script := fmt.Sprintf(`set -e
 mkdir -p /root/.cloudflared /var/log /var/run
 : >> %s
-nohup %s tunnel --no-autoupdate --url %q >%s 2>&1 &
+nohup %s tunnel --no-autoupdate --protocol %s --url %q >%s 2>&1 &
 echo $! > %s
-`, h.cfg.CFLog, h.cfg.CFBin, origin, h.cfg.CFLog, h.cfg.CFPid)
+`, h.cfg.CFLog, h.cfg.CFBin, h.cfg.CFProtocol, origin, h.cfg.CFLog, h.cfg.CFPid)
 	if _, err := h.guestSh(script); err != nil {
 		return err
 	}
@@ -248,14 +248,26 @@ func (h *helper) doNamedStart(args []string) error {
 }
 
 func (h *helper) doNamedApply(args []string) error {
-	if len(args) < 2 {
+	if len(args) < 1 {
 		return fmt.Errorf("named-apply requires tunnel name and at least one host=origin pair")
 	}
 	name := args[0]
-	pairs := args[1:]
+	args = args[1:]
 	if name == "" {
 		return fmt.Errorf("named-apply requires tunnel name")
 	}
+	if len(args) > 0 && strings.HasPrefix(args[0], "protocol=") {
+		p, err := normalizeProtocol(strings.TrimPrefix(args[0], "protocol="))
+		if err != nil {
+			return err
+		}
+		h.cfg.CFProtocol = p
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return fmt.Errorf("named-apply requires at least one host=origin pair")
+	}
+	pairs := args
 	routes := map[string]string{}
 	var hosts []string
 	for _, pair := range pairs {
@@ -365,7 +377,7 @@ func (h *helper) writeIngress(cfgPath, uuid string, hosts []string, originFor fu
 	var b strings.Builder
 	b.WriteString("tunnel: " + uuid + "\n")
 	b.WriteString("credentials-file: /root/.cloudflared/" + uuid + ".json\n")
-	b.WriteString("protocol: http2\n")
+	b.WriteString("protocol: " + h.cfg.CFProtocol + "\n")
 	b.WriteString("ingress:\n")
 	for _, host := range hosts {
 		b.WriteString("  - hostname: " + host + "\n")

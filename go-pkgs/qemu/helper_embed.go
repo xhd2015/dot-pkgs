@@ -2,8 +2,8 @@ package qemu
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
 	"embed"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"io/fs"
@@ -285,6 +285,7 @@ func HelperFlags(cfg Config) []string {
 		"--cf-log", cfg.CFLog,
 		"--cert", cfg.CFCert,
 		"--cf-ver", cfg.CFVersion,
+		"--cf-protocol", cfg.CFProtocol,
 		"--default-origin", cfg.CFOriginURL,
 	}
 }

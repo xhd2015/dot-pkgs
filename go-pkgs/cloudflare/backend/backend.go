@@ -38,7 +38,8 @@ type Route struct {
 	Hostname string // e.g. hello-world.xhd2015.xyz
 	Origin   string // e.g. http://127.0.0.1:18080 or http://10.0.2.2:18080
 	// Protocol selects the cloudflared edge transport ("http2" or "quic").
-	// Empty keeps whatever the tunnel already recorded.
+	// Empty keeps whatever the tunnel already recorded, falling back to QUIC.
+	// Unix socket origins + WebSocket require QUIC.
 	Protocol string
 }
 

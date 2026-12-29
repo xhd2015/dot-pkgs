@@ -9,6 +9,8 @@ import (
 // A private, unique Unix socket is crash-safe: a surviving connector can never
 // accidentally publish an unrelated app that reuses an ephemeral TCP port.
 // Stale sockets have no listener and are never reused by later managers.
+// Note: a Unix socket origin requires QUIC for WebSocket support; see
+// ManagedPublisher.Protocol and cloudflare/cloudflared#560.
 func listenRelay(useUnix bool) (net.Listener, string, func(), error) {
 	if !useUnix {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")

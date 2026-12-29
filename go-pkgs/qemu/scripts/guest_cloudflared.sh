@@ -15,6 +15,7 @@ CF_URL_FILE=/root/.cloudflared/work-qemu-url
 CERT="${QEMU_CF_CERT:-/root/.cloudflared/cert.pem}"
 OLD_LOG=/var/log/cloudflared.log
 CF_VER="${QEMU_CF_VERSION:-2025.11.1}"
+CF_PROTOCOL="${QEMU_CF_PROTOCOL:-quic}"
 CF_DL=https://github.com/cloudflare/cloudflared/releases/download/${CF_VER}/cloudflared-linux-amd64
 DEFAULT_ORIGIN="${QEMU_CF_ORIGIN_URL:-http://127.0.0.1:8080}"
 ACTION=${1:-status}
@@ -194,7 +195,7 @@ start)
 	guest_sh "set -e
 mkdir -p /root/.cloudflared /var/log /var/run
 : >> $CF_LOG
-nohup $CF_BIN tunnel --no-autoupdate --url '$ORIGIN' >$CF_LOG 2>&1 &
+nohup $CF_BIN tunnel --no-autoupdate --protocol '$CF_PROTOCOL' --url '$ORIGIN' >$CF_LOG 2>&1 &
 echo \$! > $CF_PID
 "
 	url=
@@ -341,7 +342,7 @@ named-start)
 	test -n "$UUID"
 	echo uuid=$UUID
 	CFG=/root/.cloudflared/${NAME}.yml
-	cfg_printf="printf '%s\\n' 'tunnel: ${UUID}' 'credentials-file: /root/.cloudflared/${UUID}.json' 'protocol: http2' 'ingress:'"
+	cfg_printf="printf '%s\\n' 'tunnel: ${UUID}' 'credentials-file: /root/.cloudflared/${UUID}.json' 'protocol: ${CF_PROTOCOL}' 'ingress:'"
 	for h in "${HOSTS[@]}"; do
 		cfg_printf="${cfg_printf} '  - hostname: ${h}' '    service: ${ORIGIN}'"
 	done
@@ -382,7 +383,7 @@ named-drop-canonical)
 	UUID=$(find_tunnel_uuid "$NAME")
 	test -n "$UUID"
 	CFG=/root/.cloudflared/${NAME}.yml
-	guest_sh "printf '%s\\n' 'tunnel: ${UUID}' 'credentials-file: /root/.cloudflared/${UUID}.json' 'protocol: http2' 'ingress:' '  - hostname: ${KEEP}' '    service: ${ORIGIN}' '  - service: http_status:404' > ${CFG}"
+	guest_sh "printf '%s\\n' 'tunnel: ${UUID}' 'credentials-file: /root/.cloudflared/${UUID}.json' 'protocol: ${CF_PROTOCOL}' 'ingress:' '  - hostname: ${KEEP}' '    service: ${ORIGIN}' '  - service: http_status:404' > ${CFG}"
 	echo dropped=${DROP:-}
 	echo kept=$KEEP
 	guest_sh "pkill -x cloudflared || true; sleep 1; pkill -9 -x cloudflared || true" || true
@@ -425,7 +426,7 @@ named-apply)
 	echo uuid=$UUID
 	CFG=/root/.cloudflared/${NAME}.yml
 	# Build ingress lines in a temp script on the guest
-	INGRESS_BUILD="printf '%s\\n' 'tunnel: ${UUID}' 'credentials-file: /root/.cloudflared/${UUID}.json' 'protocol: http2' 'ingress:'"
+	INGRESS_BUILD="printf '%s\\n' 'tunnel: ${UUID}' 'credentials-file: /root/.cloudflared/${UUID}.json' 'protocol: ${CF_PROTOCOL}' 'ingress:'"
 	FIRST_HOST=
 	for pair in "$@"; do
 		host=${pair%%=*}

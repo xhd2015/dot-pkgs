@@ -31,7 +31,9 @@ type AttachOptions struct {
 	ForceRestart bool
 	// Protocol selects the cloudflared edge transport ("http2" or "quic").
 	// Empty keeps whatever the tunnel already recorded, falling back to
-	// DefaultTunnelProtocol — so a caller that does not care never resets it.
+	// DefaultTunnelProtocol (quic). Use QUIC for unix socket origins that must
+	// carry WebSocket traffic: cloudflared's HTTP/2 WebSocket path fails with
+	// "no Host in request URL" for a unix origin.
 	Protocol string
 }
 
@@ -110,14 +112,38 @@ func Attach(opts AttachOptions) (*Session, error) {
 	// A protocol change is a restart reason just like an ingress change: the
 	// connector must be relaunched for the new --protocol flag to take effect.
 	protocolChanged := false
+	previousProtocol := strings.TrimSpace(st.Protocol)
 	if strings.TrimSpace(opts.Protocol) != "" {
 		normalized, perr := NormalizeProtocol(opts.Protocol)
 		if perr != nil {
 			return nil, perr
 		}
-		if effectiveProtocol(st.Protocol) != normalized {
+		if previousProtocol == "" {
+			// Legacy state had no recorded protocol and its connector may be
+			// running under the old http2 default. Only restart when the caller
+			// asks for a non-legacy protocol.
+			if normalized != ProtocolHTTP2 && st.ConnectorPID > 0 {
+				protocolChanged = true
+			}
+		} else if effectiveProtocol(previousProtocol) != normalized {
 			protocolChanged = true
 		}
+		st.Protocol = normalized
+	} else if previousProtocol == "" {
+		// No caller choice: adopt the new default. A live connector from a
+		// pre-quic state was started with http2, so restart it once.
+		st.Protocol = DefaultTunnelProtocol
+		if st.ConnectorPID > 0 {
+			protocolChanged = true
+		}
+	} else if normalized, perr := NormalizeProtocol(previousProtocol); perr != nil {
+		// A corrupted/unknown recorded value falls back to the default and
+		// restarts once rather than starting a connector with invalid state.
+		st.Protocol = DefaultTunnelProtocol
+		if st.ConnectorPID > 0 {
+			protocolChanged = true
+		}
+	} else {
 		st.Protocol = normalized
 	}
 

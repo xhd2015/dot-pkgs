@@ -203,3 +203,81 @@ func TestAttachRejectsInvalidProtocol(t *testing.T) {
 		t.Fatalf("invalid protocol still started a connector: %d", runner.runs)
 	}
 }
+
+func newAttachProtocolFixture(t *testing.T, tunnelName string) (string, *countingAttachRunner, AttachOptions) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	id := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	cf := filepath.Join(home, ".cloudflared")
+	if err := os.MkdirAll(cf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cf, id+".json"), []byte(`{"AccountTag":"x"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := json.Marshal([]TunnelInfo{{ID: id, Name: tunnelName}})
+	runner := &countingAttachRunner{list: list}
+	opts := AttachOptions{
+		Domain: "*.example.com", LocalURL: "unix:/tmp/relay.sock",
+		TunnelName: tunnelName, ConfigDir: cf, Runner: runner, SkipDNS: true,
+	}
+	return cf, runner, opts
+}
+
+func TestAttachDefaultsToQUIC(t *testing.T) {
+	cf, runner, opts := newAttachProtocolFixture(t, "default-proto")
+	if _, err := Attach(opts); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := ManagedTunnelDir(cf, opts.TunnelName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadTunnelState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Protocol != ProtocolQUIC {
+		t.Fatalf("default protocol = %q, want quic", st.Protocol)
+	}
+	if _, err := Attach(opts); err != nil {
+		t.Fatal(err)
+	}
+	if runner.runs != 1 {
+		t.Fatalf("empty-protocol re-attach restarted: %d", runner.runs)
+	}
+}
+
+func TestAttachMigratesLegacyEmptyProtocolToQUIC(t *testing.T) {
+	cf, runner, opts := newAttachProtocolFixture(t, "legacy-proto")
+	dir, err := ManagedTunnelDir(cf, opts.TunnelName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveTunnelState(dir, &TunnelState{
+		TunnelName:   opts.TunnelName,
+		ConnectorPID: 1,
+		Hosts: map[string]*HostEntry{
+			opts.Domain: {Service: opts.LocalURL},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Attach(opts); err != nil {
+		t.Fatal(err)
+	}
+	if runner.runs != 1 {
+		t.Fatalf("legacy empty protocol did not restart the connector: %d", runner.runs)
+	}
+	st, err := LoadTunnelState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Protocol != ProtocolQUIC {
+		t.Fatalf("legacy state protocol = %q, want quic", st.Protocol)
+	}
+}

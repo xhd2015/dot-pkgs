@@ -19,6 +19,7 @@ type config struct {
 	Cert          string
 	OldLog        string
 	CFVersion     string
+	CFProtocol    string
 	DefaultOrigin string
 	QemuPIDFile   string
 }
@@ -43,6 +44,7 @@ func defaults() config {
 		Cert:          envOr("QEMU_CF_CERT", "/root/.cloudflared/cert.pem"),
 		OldLog:        "/var/log/cloudflared.log",
 		CFVersion:     envOr("QEMU_CF_VERSION", "2025.11.1"),
+		CFProtocol:    envOr("QEMU_CF_PROTOCOL", "quic"),
 		DefaultOrigin: envOr("QEMU_CF_ORIGIN_URL", "http://127.0.0.1:8080"),
 		QemuPIDFile:   "", // filled after Dir known
 	}
@@ -101,6 +103,11 @@ func loadConfig(argv []string) parsedArgs {
 			cfg.CFVersion = argv[i]
 		case strings.HasPrefix(a, "--cf-ver="):
 			cfg.CFVersion = strings.TrimPrefix(a, "--cf-ver=")
+		case a == "--cf-protocol" && i+1 < len(argv):
+			i++
+			cfg.CFProtocol = argv[i]
+		case strings.HasPrefix(a, "--cf-protocol="):
+			cfg.CFProtocol = strings.TrimPrefix(a, "--cf-protocol=")
 		case a == "--default-origin" && i+1 < len(argv):
 			i++
 			cfg.DefaultOrigin = argv[i]
@@ -119,7 +126,25 @@ func loadConfig(argv []string) parsedArgs {
 		return parsedArgs{err: fmt.Errorf("action required")}
 	}
 	cfg.QemuPIDFile = cfg.Dir + "/qemu.pid"
+	protocol, err := normalizeProtocol(cfg.CFProtocol)
+	if err != nil {
+		return parsedArgs{err: err}
+	}
+	cfg.CFProtocol = protocol
 	return parsedArgs{cfg: cfg, action: rest[0], args: rest[1:]}
+}
+
+func normalizeProtocol(p string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(p))
+	if v == "" {
+		return "quic", nil
+	}
+	switch v {
+	case "quic", "http2":
+		return v, nil
+	default:
+		return "", fmt.Errorf("unknown protocol %q (want quic|http2)", p)
+	}
 }
 
 func envOr(k, def string) string {
@@ -158,5 +183,6 @@ Flags:
   --cf-log PATH           log file in guest
   --cert PATH             cert.pem in guest
   --cf-ver VER            cloudflared download version
+  --cf-protocol P         cloudflared edge transport: quic (default) or http2
   --default-origin URL    default origin for start/status
 `

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/xhd2015/dot-pkgs/go-pkgs/cloudflare"
 	"github.com/xhd2015/dot-pkgs/go-pkgs/qemu"
 )
 
@@ -24,8 +25,9 @@ type qemuBackend struct {
 }
 
 type routeRegistry struct {
-	Tunnel string            `json:"tunnel"`
-	Routes map[string]string `json:"routes"` // hostname → origin
+	Tunnel   string            `json:"tunnel"`
+	Protocol string            `json:"protocol,omitempty"` // empty = quic default
+	Routes   map[string]string `json:"routes"`             // hostname → origin
 }
 
 func newQemuBackend(s Select) *qemuBackend {
@@ -122,6 +124,19 @@ func (q *qemuBackend) UpsertRoute(ctx context.Context, r Route) (string, error) 
 		reg.Routes = map[string]string{}
 	}
 	q.mergeGuestIngress(reg)
+	protocol := strings.TrimSpace(r.Protocol)
+	if protocol == "" {
+		protocol = strings.TrimSpace(reg.Protocol)
+	}
+	if protocol == "" {
+		protocol = cloudflare.DefaultTunnelProtocol
+	}
+	normalized, perr := cloudflare.NormalizeProtocol(protocol)
+	if perr != nil {
+		return "", perr
+	}
+	protocolChanged := strings.TrimSpace(reg.Protocol) != normalized
+	reg.Protocol = normalized
 	prev := reg.Routes[r.Hostname]
 	reg.Routes[r.Hostname] = r.Origin
 	if err := q.saveRegistry(reg); err != nil {
@@ -129,7 +144,7 @@ func (q *qemuBackend) UpsertRoute(ctx context.Context, r Route) (string, error) 
 	}
 	// Skip guest CF restart when the mapping is already live — bouncing the
 	// connector drops the public tunnel (and remote-agent HTTP) mid-request.
-	if prev == r.Origin {
+	if prev == r.Origin && !protocolChanged {
 		fmt.Fprintf(q.log, "qemu backend: route %s already -> %s; skip apply\n", r.Hostname, r.Origin)
 		return publicURL(r.Hostname), nil
 	}
@@ -222,7 +237,15 @@ func (q *qemuBackend) applyRegistry(reg *routeRegistry) error {
 	}
 	sort.Strings(hosts)
 	fmt.Fprintf(q.log, "qemu backend: applying %d routes on tunnel %s\n", len(hosts), reg.Tunnel)
-	return q.m.CFNamedApply(reg.Tunnel, hosts, reg.Routes, "")
+	protocol := strings.TrimSpace(reg.Protocol)
+	if protocol == "" {
+		protocol = cloudflare.DefaultTunnelProtocol
+	}
+	normalized, err := cloudflare.NormalizeProtocol(protocol)
+	if err != nil {
+		return err
+	}
+	return q.m.CFNamedApply(reg.Tunnel, hosts, reg.Routes, normalized)
 }
 
 // mergeGuestIngress pulls hostname→origin from the live guest yml so Upsert

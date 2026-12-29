@@ -35,14 +35,6 @@ type Process struct {
 	onPID      func(int)
 }
 
-// DefaultTunnelProtocol is the edge transport used when a caller does not
-// choose one. The "auto" default tries QUIC first, which is blocked or
-// degraded on many corporate networks: QUIC dial timeouts delay connector
-// startup for minutes and long-lived h2 fallback connections still decay on
-// lossy paths. http2 therefore stays the default, matching ai-critic's
-// unified_tunnel default, while a host on a lossy uplink can opt into QUIC.
-const DefaultTunnelProtocol = "http2"
-
 // ProtocolHTTP2 multiplexes every stream over one TCP connection.
 const ProtocolHTTP2 = "http2"
 
@@ -50,9 +42,18 @@ const ProtocolHTTP2 = "http2"
 // collapsing the congestion window for the whole connection.
 const ProtocolQUIC = "quic"
 
+// DefaultTunnelProtocol is the edge transport used when a caller does not
+// choose one. QUIC is the default because cloudflared's HTTP/2 transport
+// cannot serve WebSocket upgrades to unix socket origins: it omits the
+// origin URL host and net/http fails with "no Host in request URL" (see
+// cloudflare/cloudflared#560; the HTTP/2 fix, PR #1847, is not merged yet).
+// In particular, unix socket origins + WebSocket require QUIC. Callers on
+// UDP-restricted networks can explicitly pass ProtocolHTTP2, but that gives
+// up WebSocket support for unix socket origins.
+const DefaultTunnelProtocol = ProtocolQUIC
+
 // NormalizeProtocol validates a caller-supplied edge protocol. Empty means
-// "not specified" and resolves to DefaultTunnelProtocol, so an install that
-// never sets it behaves exactly as before.
+// "not specified" and resolves to DefaultTunnelProtocol (quic).
 func NormalizeProtocol(p string) (string, error) {
 	v := strings.ToLower(strings.TrimSpace(p))
 	switch v {

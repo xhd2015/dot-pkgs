@@ -22,6 +22,7 @@ type Config struct {
 	CFLog       string
 	CFPid       string
 	CFVersion   string
+	CFProtocol  string // cloudflared edge transport: "quic" (default) or "http2"
 	Accel       string // "tcg" or "hvf" etc display label
 }
 
@@ -47,6 +48,7 @@ func WorkDevConfig() Config {
 		CFLog:       "/var/log/work-qemu-cloudflared.log",
 		CFPid:       "/var/run/work-qemu-cloudflared.pid",
 		CFVersion:   "2025.11.1",
+		CFProtocol:  "quic",
 		Accel:       "tcg",
 	}
 }

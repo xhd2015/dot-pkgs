@@ -70,14 +70,17 @@ func TestTunnelRunArgsAltCarriesProtocol(t *testing.T) {
 	}
 }
 
-// The historical default must stay http2: an install that never configures a
-// protocol has to keep the exact pre-existing behaviour.
-func TestDefaultTunnelProtocolStaysHTTP2(t *testing.T) {
-	if DefaultTunnelProtocol != ProtocolHTTP2 {
-		t.Fatalf("DefaultTunnelProtocol = %q, want http2", DefaultTunnelProtocol)
+// The default is QUIC so unix socket origins keep WebSocket support; an
+// explicit http2 choice must still be honored as an opt-out.
+func TestDefaultTunnelProtocolIsQUIC(t *testing.T) {
+	if DefaultTunnelProtocol != ProtocolQUIC {
+		t.Fatalf("DefaultTunnelProtocol = %q, want quic", DefaultTunnelProtocol)
 	}
-	if got := tunnelRunArgs("/tmp/c.yml", "t", ""); findFlag(got, "--protocol") != ProtocolHTTP2 {
-		t.Fatalf("empty protocol did not resolve to http2: %v", got)
+	if got := tunnelRunArgs("/tmp/c.yml", "t", ""); findFlag(got, "--protocol") != ProtocolQUIC {
+		t.Fatalf("empty protocol did not resolve to quic: %v", got)
+	}
+	if got := tunnelRunArgs("/tmp/c.yml", "t", ProtocolHTTP2); findFlag(got, "--protocol") != ProtocolHTTP2 {
+		t.Fatalf("explicit http2 did not stay http2: %v", got)
 	}
 }
 
@@ -184,8 +187,8 @@ func TestTunnelStateProtocolRoundTrip(t *testing.T) {
 	if st.Protocol != "" {
 		t.Fatalf("legacy Protocol = %q, want empty", st.Protocol)
 	}
-	if got := effectiveProtocol(st.Protocol); got != ProtocolHTTP2 {
-		t.Fatalf("legacy effective protocol = %q, want http2", got)
+	if got := effectiveProtocol(st.Protocol); got != ProtocolQUIC {
+		t.Fatalf("legacy effective protocol = %q, want quic", got)
 	}
 
 	st.Protocol = ProtocolQUIC

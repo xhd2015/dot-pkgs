@@ -1,7 +1,12 @@
 package backend
 
 import (
+	"bytes"
+	"io"
+	"strings"
 	"testing"
+
+	"github.com/xhd2015/dot-pkgs/go-pkgs/qemu"
 )
 
 func TestNewSelectsKind(t *testing.T) {
@@ -40,5 +45,28 @@ func TestValidateRoute(t *testing.T) {
 	}
 	if err := validateRoute(Route{Hostname: "a.example.com", Origin: "http://127.0.0.1:1"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestQemuApplyRegistryPassesProtocol(t *testing.T) {
+	var out bytes.Buffer
+	q := &qemuBackend{
+		m: &qemu.Manager{
+			Cfg:    qemu.Config{Dir: t.TempDir()},
+			DryRun: true,
+			Stdout: &out,
+		},
+		log: io.Discard,
+	}
+	reg := &routeRegistry{
+		Tunnel:   "proto-test",
+		Protocol: "http2",
+		Routes:   map[string]string{"a.example.com": "http://127.0.0.1:1"},
+	}
+	if err := q.applyRegistry(reg); err != nil {
+		t.Fatal(err)
+	}
+	if s := out.String(); !strings.Contains(s, "named-apply") || !strings.Contains(s, "protocol=http2") {
+		t.Fatalf("qemu apply did not carry protocol=http2:\n%s", s)
 	}
 }

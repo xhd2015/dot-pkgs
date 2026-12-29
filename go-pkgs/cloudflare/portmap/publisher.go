@@ -21,6 +21,11 @@ type ManagedPublisher struct {
 	ConfigDir  string
 	DNS        DNSController
 	Log        io.Writer
+	// Protocol selects the cloudflared edge transport ("http2" or "quic").
+	// Empty uses cloudflare.DefaultTunnelProtocol (quic). A unix socket
+	// origin requires quic for WebSocket support: the HTTP/2 transport fails
+	// with "http: no Host in request URL".
+	Protocol string
 	// Step optionally receives one progress line per publish stage, e.g.
 	// "verifying Cloudflare domain example.com". Publish calls it while
 	// holding its lock: the callback must not re-enter the publisher, and a
@@ -185,7 +190,7 @@ func (p *ManagedPublisher) Reconcile(ctx context.Context, origin string) error {
 				return err
 			}
 		} else {
-			_, err := cloudflare.Attach(cloudflare.AttachOptions{Domain: wildcard, LocalURL: origin, TunnelName: p.TunnelName, ConfigDir: p.ConfigDir, Log: p.Log, SkipDNS: true, ForceRestart: true})
+			_, err := cloudflare.Attach(p.attachOptions(wildcard, origin, true))
 			if err != nil {
 				return err
 			}
@@ -205,8 +210,21 @@ func (p *ManagedPublisher) attach(ctx context.Context, wildcard, origin string) 
 	if p.attachFn != nil {
 		return p.attachFn(ctx, wildcard, origin)
 	}
-	_, err := cloudflare.Attach(cloudflare.AttachOptions{Domain: wildcard, LocalURL: origin, TunnelName: p.TunnelName, ConfigDir: p.ConfigDir, Log: p.Log, SkipDNS: true})
+	_, err := cloudflare.Attach(p.attachOptions(wildcard, origin, false))
 	return err
+}
+
+func (p *ManagedPublisher) attachOptions(wildcard, origin string, forceRestart bool) cloudflare.AttachOptions {
+	return cloudflare.AttachOptions{
+		Domain:       wildcard,
+		LocalURL:     origin,
+		TunnelName:   p.TunnelName,
+		ConfigDir:    p.ConfigDir,
+		Log:          p.Log,
+		Protocol:     p.Protocol,
+		SkipDNS:      true,
+		ForceRestart: forceRestart,
+	}
 }
 func (p *ManagedPublisher) detach(ctx context.Context, wildcard string) error {
 	if p.detachFn != nil {

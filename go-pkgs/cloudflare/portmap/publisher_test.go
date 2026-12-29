@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"testing"
+
+	"github.com/xhd2015/dot-pkgs/go-pkgs/cloudflare"
 )
 
 type fakeDNS struct {
@@ -93,5 +95,31 @@ func TestManagedPublisherStepIsOptional(t *testing.T) {
 		attachFn:       func(context.Context, string, string) error { return nil }}
 	if err := p.Publish(context.Background(), "dev-port-1.example.com", "http://127.0.0.1:9999"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestManagedPublisherCarriesProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"default", "", cloudflare.ProtocolQUIC},
+		{"explicit quic", cloudflare.ProtocolQUIC, cloudflare.ProtocolQUIC},
+		{"explicit http2", cloudflare.ProtocolHTTP2, cloudflare.ProtocolHTTP2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &ManagedPublisher{Protocol: tc.in}
+			got, err := cloudflare.NormalizeProtocol(p.attachOptions("*.example.com", "unix:/tmp/http.sock", false).Protocol)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("protocol = %q, want %q", got, tc.want)
+			}
+			if !p.attachOptions("*.example.com", "unix:/tmp/http.sock", true).ForceRestart {
+				t.Fatal("reconcile options must force restart")
+			}
+		})
 	}
 }

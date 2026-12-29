@@ -270,7 +270,9 @@ func GuestOriginForPort(port int) string {
 // CFNamedApply ensures a named tunnel in the guest with per-host origins,
 // routes DNS, and restarts guest cloudflared.
 // routes maps hostname → origin URL.
-func (m *Manager) CFNamedApply(tunnelName string, hostnames []string, routes map[string]string, _ string) error {
+// protocol selects the cloudflared edge transport ("quic" or "http2"); empty
+// uses the helper's configured default (quic).
+func (m *Manager) CFNamedApply(tunnelName string, hostnames []string, routes map[string]string, protocol string) error {
 	if tunnelName == "" {
 		return fmt.Errorf("tunnel name is required")
 	}
@@ -291,7 +293,11 @@ func (m *Manager) CFNamedApply(tunnelName string, hostnames []string, routes map
 		}
 		sort.Strings(pairs)
 	}
-	extra := append([]string{tunnelName}, pairs...)
+	extra := []string{tunnelName}
+	if p := strings.TrimSpace(protocol); p != "" {
+		extra = append(extra, "protocol="+p)
+	}
+	extra = append(extra, pairs...)
 	out, err := m.runCFOut("named-apply", extra...)
 	// Script may still exit non-zero after a successful apply (e.g. set -e
 	// race around status probes); treat applied=yes as success.

@@ -23,8 +23,9 @@ type TunnelState struct {
 	ConnectorPID    int                   `json:"connector_pid,omitempty"`
 	Hosts           map[string]*HostEntry `json:"hosts"` // key = hostname
 	// Protocol is the cloudflared edge transport for this tunnel. Empty means
-	// "not configured" and resolves to DefaultTunnelProtocol, so a state.json
-	// written before this field existed keeps working unchanged.
+	// "not configured" and resolves to DefaultTunnelProtocol (quic), so a
+	// state.json written before this field existed keeps working. Explicit
+	// http2 remains an opt-out; unix socket origins + WebSocket require quic.
 	Protocol string `json:"protocol,omitempty"`
 }
 
